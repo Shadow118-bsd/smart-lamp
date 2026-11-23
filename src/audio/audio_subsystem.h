@@ -61,10 +61,10 @@ inline void init_i2s_speaker() {
         i2s_set_pin(I2S_NUM_1, &pin_config);
         i2s_zero_dma_buffer(I2S_NUM_1);
 
-        // Ensure strong high-fidelity drive capability for I2S clocks & data on jumper wires
-        gpio_set_drive_capability((gpio_num_t)PIN_I2S_BCLK, GPIO_DRIVE_CAP_3);
-        gpio_set_drive_capability((gpio_num_t)PIN_I2S_LRC, GPIO_DRIVE_CAP_3);
-        gpio_set_drive_capability((gpio_num_t)PIN_I2S_DIN, GPIO_DRIVE_CAP_3);
+        // Use gentle drive strength (5mA) to prevent high-speed I2S BCLK (GPIO10) crosstalk into adjacent I2C SCL/SDA (GPIO9/8)
+        gpio_set_drive_capability((gpio_num_t)PIN_I2S_BCLK, GPIO_DRIVE_CAP_0);
+        gpio_set_drive_capability((gpio_num_t)PIN_I2S_LRC, GPIO_DRIVE_CAP_0);
+        gpio_set_drive_capability((gpio_num_t)PIN_I2S_DIN, GPIO_DRIVE_CAP_0);
 
         i2s_start(I2S_NUM_1);
         g_speaker_online = true;
@@ -370,7 +370,7 @@ inline void play_tone(float freq_hz, uint32_t duration_ms, float volume = 0.5f) 
             phase += phase_step;
             if (phase >= 2.0f * PI) phase -= 2.0f * PI;
         }
-        i2s_write(I2S_NUM_1, buffer, chunk_samples * 4, &bytes_written, portMAX_DELAY);
+        i2s_write(I2S_NUM_1, buffer, chunk_samples * 4, &bytes_written, pdMS_TO_TICKS(100));
         samples_generated += chunk_samples;
     }
     i2s_zero_dma_buffer(I2S_NUM_1);
@@ -379,13 +379,14 @@ inline void play_tone(float freq_hz, uint32_t duration_ms, float volume = 0.5f) 
 inline void play_startup_chime() {
     if (!g_speaker_online) return;
     Serial.println("[AUDIO] Playing gentle test chime (C5 -> E5 -> G5 -> C6)...");
-    play_tone(523.25f, 120, 0.70f); // C5
+    // Safe low-current amplitude (0.20..0.25) prevents 5V/3.3V breadboard rail sag & OLED glitches
+    play_tone(523.25f, 100, 0.20f); // C5
     delay(20);
-    play_tone(659.25f, 120, 0.70f); // E5
+    play_tone(659.25f, 100, 0.20f); // E5
     delay(20);
-    play_tone(783.99f, 120, 0.70f); // G5
+    play_tone(783.99f, 100, 0.22f); // G5
     delay(20);
-    play_tone(1046.50f, 260, 0.75f); // C6
+    play_tone(1046.50f, 180, 0.25f); // C6
     Serial.println("[AUDIO] Startup chime completed.");
 }
 

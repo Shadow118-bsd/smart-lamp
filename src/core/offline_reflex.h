@@ -100,20 +100,24 @@ public:
 private:
     void triggerHunchAlert() {
         Serial.println(F("[OFFLINE_REFLEX] Posture Alert: User sitting too close (<25cm) -> Playing local chime!"));
-        // Gentle soft double-tone alert (low current draw to prevent 3.3V power dip): A5 (880Hz) -> F5 (698Hz)
-        play_tone(880.0f, 60, 0.15f);
+        // Ultra-low-current gentle alert (0.06..0.08 on 12dB 3W amp) prevents 3.3V breadboard sag & OLED glitch
+        play_tone(880.0f, 50, 0.06f);
         delay(20);
-        play_tone(698.46f, 80, 0.18f);
+        play_tone(698.46f, 65, 0.08f);
+        delay(10);
+        enforce_hardware_shield(); // Re-anchor OLED registers immediately after speaker transient
     }
 
     void triggerOverdueAlert() {
         Serial.println(F("[OFFLINE_REFLEX] Overdue Alert: 45m study limit reached -> Playing rest chime!"));
-        // Rest suggestion melody: E5 (659Hz) -> G5 (784Hz) -> C6 (1046Hz)
-        play_tone(659.25f, 150, 0.40f);
-        delay(40);
-        play_tone(783.99f, 150, 0.40f);
-        delay(40);
-        play_tone(1046.50f, 280, 0.45f);
+        // Gentle low-current rest suggestion melody: E5 (659Hz) -> G5 (784Hz) -> C6 (1046Hz)
+        play_tone(659.25f, 120, 0.12f);
+        delay(30);
+        play_tone(783.99f, 120, 0.12f);
+        delay(30);
+        play_tone(1046.50f, 200, 0.15f);
+        delay(10);
+        enforce_hardware_shield();
     }
 
     bool m_is_offline;
