@@ -39,8 +39,28 @@ inline void draw_lightning_bolt(int x, int y) {
     display.drawPixel(x + 1, y + 7, SSD1306_WHITE);
 }
 
+// ============================================================================
+// HEXA HARDWARE DEFENSE SHIELD (ATOMIC SINGLE-TRANSACTION COMMAND STREAM)
+// Pairs double-byte commands (D3 00, DA 12, A8 3F) without intermediate STOP conditions
+// ============================================================================
+inline void enforce_hardware_shield() {
+    Wire.beginTransmission(OLED_I2C_ADDR);
+    Wire.write(0x00);                        // Co = 0, D/C = 0 (Command Stream)
+    Wire.write(SSD1306_DISPLAYALLON_RESUME); // 0xA4: Force release from 0xA5 white screen latch
+    Wire.write(SSD1306_DEACTIVATE_SCROLL);   // 0x2E: Force kill continuous scroll
+    Wire.write(SSD1306_SETSTARTLINE | 0x00); // 0x40: Hardware line anchor Start Line 0
+    Wire.write(SSD1306_SETDISPLAYOFFSET);    // 0xD3: Set vertical display offset
+    Wire.write(0x00);                        // 0x00: Parameter for 0xD3 (offset = 0)
+    Wire.write(SSD1306_SETCOMPINS);          // 0xDA: Hardware COM Pins Configuration
+    Wire.write(0x12);                        // 0x12: Parameter for 0xDA (Alternative COM, 128x64)
+    Wire.write(SSD1306_SETMULTIPLEX);        // 0xA8: Set Multiplex Ratio
+    Wire.write(0x3F);                        // 0x3F: Parameter for 0xA8 (64 MUX scanlines)
+    Wire.endTransmission();
+}
+
 inline void show_boot_screen() {
     if (!g_oled_online) return;
+    enforce_hardware_shield();
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
     display.setTextSize(1);
@@ -56,6 +76,7 @@ inline void show_boot_screen() {
 
 inline void show_boot_voice_screen() {
     if (!g_oled_online) return;
+    enforce_hardware_shield();
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
     display.setTextSize(1);
@@ -73,15 +94,7 @@ inline void draw_menu_screen() {
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
     display.setTextWrap(false);
-    display.ssd1306_command(SSD1306_DISPLAYALLON_RESUME); // 0xA4: Force release from stray 0xA5 white screen latch
-    display.ssd1306_command(SSD1306_DEACTIVATE_SCROLL);    // 0x2E: Force kill any stray continuous scrolling/jumping
-    display.ssd1306_command(SSD1306_SETSTARTLINE | 0x00);  // 0x40: 1-byte hardware lock Start Line to 0
-    display.ssd1306_command(SSD1306_SETDISPLAYOFFSET);     // 0xD3: Reset vertical display offset to 0
-    display.ssd1306_command(0x00);
-    display.ssd1306_command(SSD1306_SETCOMPINS);           // 0xDA: Hardware COM Pins Configuration
-    display.ssd1306_command(0x12);                         // 0x12: Alternative COM Pin config (128x64) - Kills interleaved double screen!
-    display.ssd1306_command(SSD1306_SETMULTIPLEX);         // 0xA8: 64 MUX
-    display.ssd1306_command(0x3F);
+    enforce_hardware_shield();
 
     // Header (y = 0..9)
     display.setTextSize(1);
@@ -210,16 +223,7 @@ inline void update_oled_display() {
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
     display.setTextWrap(false); // Prevent stray overflow characters from jumping rows and corrupting layout
-
-    display.ssd1306_command(SSD1306_DISPLAYALLON_RESUME); // 0xA4: Force release from stray 0xA5 white screen latch
-    display.ssd1306_command(SSD1306_DEACTIVATE_SCROLL);    // 0x2E: Force kill any stray continuous scrolling/jumping
-    display.ssd1306_command(SSD1306_SETSTARTLINE | 0x00);  // 0x40: 1-byte hardware lock Start Line to 0
-    display.ssd1306_command(SSD1306_SETDISPLAYOFFSET);     // 0xD3: Reset vertical display offset to 0
-    display.ssd1306_command(0x00);
-    display.ssd1306_command(SSD1306_SETCOMPINS);           // 0xDA: Hardware COM Pins Configuration
-    display.ssd1306_command(0x12);                         // 0x12: Alternative COM Pin config (128x64) - Kills interleaved double screen!
-    display.ssd1306_command(SSD1306_SETMULTIPLEX);         // 0xA8: 64 MUX
-    display.ssd1306_command(0x3F);
+    enforce_hardware_shield();
 
     // -------------------------------------------------------------
     // Header (y = 0): Live Lamp State + "WF" + "MS" + "CCT" + Battery Status
@@ -382,6 +386,7 @@ inline bool init_oled_display() {
         g_oled_online = true;
         display.setTextWrap(false);
         Wire.setClock(I2C_CLOCK_SPEED);
+        enforce_hardware_shield();
         display.clearDisplay();
         display.display();
         delay(20);
