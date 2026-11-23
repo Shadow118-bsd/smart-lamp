@@ -219,6 +219,8 @@ void setup() {
 
     // 9. Connect Wi-Fi in dual Station + SoftAP mode (Enables direct phone connection without any router!)
     WiFi.mode(WIFI_AP_STA);
+    WiFi.setTxPower(WIFI_POWER_8_5dBm); // Cap RF TX power on ESP32-S3 SuperMini to prevent 3.3V rail droop & I2C/OLED EMI glitches
+    WiFi.setAutoReconnect(false);       // Prevent 4-second 1.13s active-scan power spikes when saved router is out of range
     WiFi.softAP("SmartLamp-AI", "12345678"); // Standalone Access Point at 192.168.4.1
     WiFi.setSleep(false); // Disable modem sleep to prevent latency
 

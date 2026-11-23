@@ -47,14 +47,20 @@ inline void enforce_hardware_shield() {
     Wire.beginTransmission(OLED_I2C_ADDR);
     Wire.write(0x00);                        // Co = 0, D/C = 0 (Command Stream)
     Wire.write(SSD1306_DISPLAYALLON_RESUME); // 0xA4: Force release from 0xA5 white screen latch
+    Wire.write(SSD1306_NORMALDISPLAY);       // 0xA6: Force normal non-inverted display
     Wire.write(SSD1306_DEACTIVATE_SCROLL);   // 0x2E: Force kill continuous scroll
+    Wire.write(SSD1306_MEMORYMODE);          // 0x20: Memory Addressing Mode
+    Wire.write(0x00);                        // 0x00: Horizontal Addressing Mode (prevents Page Mode wrap)
     Wire.write(SSD1306_SETSTARTLINE | 0x00); // 0x40: Hardware line anchor Start Line 0
+    Wire.write(SSD1306_SEGREMAP | 0x01);     // 0xA1: Segment Re-map
+    Wire.write(SSD1306_COMSCANDEC);          // 0xC8: COM Output Scan Direction
     Wire.write(SSD1306_SETDISPLAYOFFSET);    // 0xD3: Set vertical display offset
     Wire.write(0x00);                        // 0x00: Parameter for 0xD3 (offset = 0)
     Wire.write(SSD1306_SETCOMPINS);          // 0xDA: Hardware COM Pins Configuration
     Wire.write(0x12);                        // 0x12: Parameter for 0xDA (Alternative COM, 128x64)
     Wire.write(SSD1306_SETMULTIPLEX);        // 0xA8: Set Multiplex Ratio
     Wire.write(0x3F);                        // 0x3F: Parameter for 0xA8 (64 MUX scanlines)
+    Wire.write(SSD1306_DISPLAYON);           // 0xAF: Ensure Display ON
     Wire.endTransmission();
 }
 
