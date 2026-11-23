@@ -76,11 +76,26 @@
 
 ---
 
-### 2. Mandatory Anti-Jitter & Hardware Anchoring Invariants
-* **Hardware Line Anchor:** `display.ssd1306_command(SSD1306_SETSTARTLINE | 0x00);` (Command `0x40`) MUST be issued before every render in both `update_oled_display()` and `draw_menu_screen()`. This prevents internal SSD1306 line register drift from jittering the screen.
+### 2. Mandatory Anti-Jitter, Atomic Flush & Power Threshold Invariants
+* **Atomic Page-Anchored Flush (`atomic_display_flush()`):**
+  * **NEVER use `Adafruit_SSD1306::display()`** for frame updates. `Adafruit_SSD1306::display()` splits the 3-byte `0x21` (`COLUMNADDR`) command across 3 separate I2C `STOP` transactions (`0x21 [STOP] 0x00 [STOP] 0x7F [STOP]`), where `0x7F` gets misparsed as `SETSTARTLINE | 63` (vertical pixel/row jump), and calls `Wire.setClock()` twice per frame.
+  * MUST flush via `atomic_display_flush()` in **Page Addressing Mode (`0x20 0x02`)**, independently anchoring every single 8px row (`Page 0..7`, `0xB0 | page`) and half-row (`col 0` and `col 64`) in atomic I2C transactions with zero `0x7F` bytes.
+* **Atomic Hardware Shield (`enforce_hardware_shield()`):**
+  * MUST send `0xA4` (`DISPLAYALLON_RESUME`), `0xA6` (`NORMALDISPLAY`), `0x2E` (`DEACTIVATE_SCROLL`), `0x20 0x02` (`Page Mode`), `0x40` (`SSD1306_SETSTARTLINE | 0x00`), `0xA1`, `0xC8`, `0xD3 0x00` (`SETDISPLAYOFFSET=0`), `0xDA 0x12` (`Alternative COM 128x64`), `0xA8 0x3F` (`64 MUX`), `0xAF` (`DISPLAYON`) in **ONE single atomic I2C transaction** before and after every frame.
+  * **NEVER split double-byte commands (`0xD3 0x00`, `0xDA 0x12`, `0xA8 0x3F`) across separate `display.ssd1306_command()` calls**, as intermediate `STOP` conditions cause `0x12` to be parsed as column shift +32 and leave COM pins in interleaved Sequential mode.
+* **Sensor-to-OLED Data Pipeline & Row Layout (Strict Y-Coordinates):**
+  * **Header (`y = 0..9`):** `lighting.getBrightness()`, `WiFi.status()`, `g_mic_online`/`g_speaker_online`, `lighting.getCct()`, `power.getBatteryPercent()`/`isCharging()`/`isDirectDc()`.
+  * **Line 1 (`y = 12`):** `sensors.getTemperature()`, `sensors.getHumidity()` (BME280 `0x76/0x77`), `sensors.getLux()` (BH1750 `0x23`) — polled every `1000ms`.
+  * **Line 2 (`y = 23`):** `sensors.getDistanceCm()` (VL53L0X `0x29`, polled every `60ms`) with posture tags: `< 25cm` (`[CUI SAT! ]` / `[CANH BAO]`), `<= 65cm` (`[CHUAN]`), `<= 100cm` (`[NGOI XA]`), `> 100cm` (`[ROI BAN]`), or `Dist: TOF OFFLINE`.
+  * **Line 3 (`y = 34`):** `sensors.isMotionDetected()` / `sensors.isPresence()` (PIR GPIO 7, polled every `60ms`).
+  * **Line 4–5 (`y = 45..63`):** `sensors.getSessionSeconds()` + Page 7 progress bar (`x=0, y=56, w=96, h=7`).
+* **Power Rail & EMI Safety Thresholds (Mandatory to Prevent OLED Glitches on Breadboard):**
+  * **Wi-Fi TX Power:** MUST keep `WiFi.setTxPower(WIFI_POWER_8_5dBm)` and `WiFi.setAutoReconnect(false)` in `src/main.cpp`. Default `19.5 dBm` + 4-second auto-reconnect scans draw ~400mA RF spikes that dip the 3.3V rail and inject EMI into `GPIO 8/9` I2C.
+  * **Speaker Alert Amplitude (MAX98357A on shared rail):** Keep posture alert tone amplitude `<= 0.08` (`0.06..0.08`), overdue alert `<= 0.15`, startup chime `<= 0.25`, use finite `pdMS_TO_TICKS(100)` timeout on `i2s_write()` (NEVER `portMAX_DELAY` to avoid `TG0WDT_SYS_RST`), and call `enforce_hardware_shield()` immediately after alerts.
 * **Text Wrap Disabled:** `display.setTextWrap(false);` MUST be kept active. String overflows must never wrap to lower rows or displace neighboring lines.
 * **I2C Clock Speed:** MUST remain locked at **100kHz** (`100000`). NEVER increase to 400kHz, as 400kHz corrupts shared bus communications with the VL53L0X ToF sensor and drops GDDRAM data bytes.
 * **Wire Re-initialization Guard:** `display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR, false, false)` MUST pass `reset=false, periphBegin=false` to prevent resetting the shared I2C bus while other sensors are communicating.
+* **Zero-Button Flashing Guard:** NEVER write `RTC_CNTL_FORCE_DOWNLOAD_BOOT` on ESP32-S3 (causes ROM `IllegalInstruction` crash loop). Flash via `python upload.py` (1200-baud touch / USB reset).
 
 ---
 
