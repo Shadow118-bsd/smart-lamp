@@ -41,7 +41,7 @@ inline void draw_lightning_bolt(int x, int y) {
 
 // ============================================================================
 // HEXA HARDWARE DEFENSE SHIELD (ATOMIC SINGLE-TRANSACTION COMMAND STREAM)
-// Pairs double-byte commands (D3 00, DA 12, A8 3F) without intermediate STOP conditions
+// Pairs double-byte commands (20 02, D3 00, DA 12, A8 3F) without intermediate STOP
 // ============================================================================
 inline void enforce_hardware_shield() {
     Wire.beginTransmission(OLED_I2C_ADDR);
@@ -50,7 +50,7 @@ inline void enforce_hardware_shield() {
     Wire.write(SSD1306_NORMALDISPLAY);       // 0xA6: Force normal non-inverted display
     Wire.write(SSD1306_DEACTIVATE_SCROLL);   // 0x2E: Force kill continuous scroll
     Wire.write(SSD1306_MEMORYMODE);          // 0x20: Memory Addressing Mode
-    Wire.write(0x00);                        // 0x00: Horizontal Addressing Mode (prevents Page Mode wrap)
+    Wire.write(0x02);                        // 0x02: Page Addressing Mode (quarantines each 8px row!)
     Wire.write(SSD1306_SETSTARTLINE | 0x00); // 0x40: Hardware line anchor Start Line 0
     Wire.write(SSD1306_SEGREMAP | 0x01);     // 0xA1: Segment Re-map
     Wire.write(SSD1306_COMSCANDEC);          // 0xC8: COM Output Scan Direction
@@ -62,6 +62,54 @@ inline void enforce_hardware_shield() {
     Wire.write(0x3F);                        // 0x3F: Parameter for 0xA8 (64 MUX scanlines)
     Wire.write(SSD1306_DISPLAYON);           // 0xAF: Ensure Display ON
     Wire.endTransmission();
+}
+
+// ============================================================================
+// ATOMIC PAGE-ANCHORED DISPLAY FLUSH (REPLACES Adafruit_SSD1306::display())
+// Eliminates Adafruit_SSD1306::display()'s split 0x21 [STOP] 0x00 [STOP] 0x7F
+// command sequence (where 0x7F triggers SETSTARTLINE=63 vertical jumps!) and
+// anchors every single 8px Page (0..7) and 64px half-row independently.
+// ============================================================================
+inline void atomic_display_flush() {
+    uint8_t* buf = display.getBuffer();
+    if (!buf) return;
+
+    enforce_hardware_shield();
+
+    for (uint8_t page = 0; page < 8; page++) {
+        // 1. Atomic Page + Col 0 + Vertical Line Anchor for left half (cols 0..63)
+        Wire.beginTransmission(OLED_I2C_ADDR);
+        Wire.write(0x00);                        // Command stream
+        Wire.write(SSD1306_MEMORYMODE);          // 0x20: Memory Addressing Mode
+        Wire.write(0x02);                        // 0x02: Page Addressing Mode
+        Wire.write(SSD1306_SETSTARTLINE | 0x00); // 0x40: Lock Start Line to 0
+        Wire.write(SSD1306_SETDISPLAYOFFSET);    // 0xD3: Lock Display Offset to 0
+        Wire.write(0x00);                        // 0x00
+        Wire.write(0xB0 | page);                 // 0xB0..0xB7: Page Start Address
+        Wire.write(0x00);                        // 0x00: Lower Column Start Address = 0
+        Wire.write(0x10);                        // 0x10: Higher Column Start Address = 0
+        Wire.endTransmission();
+
+        Wire.beginTransmission(OLED_I2C_ADDR);
+        Wire.write(0x40);                        // Data stream
+        Wire.write(&buf[page * 128], 64);
+        Wire.endTransmission();
+
+        // 2. Atomic Page + Col 64 Anchor for right half (cols 64..127)
+        Wire.beginTransmission(OLED_I2C_ADDR);
+        Wire.write(0x00);                        // Command stream
+        Wire.write(0xB0 | page);                 // 0xB0..0xB7: Re-confirm Page Start Address
+        Wire.write(0x00);                        // 0x00: Lower nibble of col 64
+        Wire.write(0x14);                        // 0x14: Higher nibble of col 64 (0x10 | 0x04)
+        Wire.endTransmission();
+
+        Wire.beginTransmission(OLED_I2C_ADDR);
+        Wire.write(0x40);                        // Data stream
+        Wire.write(&buf[page * 128 + 64], 64);
+        Wire.endTransmission();
+    }
+
+    enforce_hardware_shield();
 }
 
 inline void show_boot_screen() {
@@ -77,7 +125,7 @@ inline void show_boot_screen() {
     display.println(F("SYSTEM BOOTING..."));
     display.setCursor(16, 48);
     display.println(F("AI SENSORS INIT"));
-    display.display();
+    atomic_display_flush();
 }
 
 inline void show_boot_voice_screen() {
@@ -93,7 +141,7 @@ inline void show_boot_voice_screen() {
     display.println(F("CHAO BAN!"));
     display.setCursor(8, 48);
     display.println(F("Tro ly den thong minh"));
-    display.display();
+    atomic_display_flush();
 }
 
 inline void draw_menu_screen() {
@@ -146,7 +194,7 @@ inline void draw_menu_screen() {
     display.setCursor(2, 54);
     display.print(F("Xoay:Chinh | Giu:Luu"));
 
-    display.display();
+    atomic_display_flush();
 }
 
 inline void draw_save_toast() {
@@ -201,7 +249,7 @@ inline void draw_save_toast() {
         display.printf("Mode: %s", LightingManager::getPreset(lighting.getMode()).name);
     }
 
-    display.display();
+    atomic_display_flush();
 }
 
 inline void update_oled_display() {
@@ -382,7 +430,7 @@ inline void update_oled_display() {
     display.setCursor(100, 56);
     display.printf("%2um", min((uint32_t)45, s_min));
 
-    display.display();
+    atomic_display_flush();
 }
 
 inline bool init_oled_display() {
@@ -394,7 +442,7 @@ inline bool init_oled_display() {
         Wire.setClock(I2C_CLOCK_SPEED);
         enforce_hardware_shield();
         display.clearDisplay();
-        display.display();
+        atomic_display_flush();
         delay(20);
         show_boot_screen();
         Serial.println("[OLED] SSD1306 128x64 ONLINE!");
