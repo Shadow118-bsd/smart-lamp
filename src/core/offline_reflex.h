@@ -100,10 +100,10 @@ public:
 private:
     void triggerHunchAlert() {
         Serial.println(F("[OFFLINE_REFLEX] Posture Alert: User sitting too close (<25cm) -> Playing local chime!"));
-        // Gentle double-tone alert: A5 (880Hz) -> F5 (698Hz)
-        play_tone(880.0f, 100, 0.35f);
-        delay(30);
-        play_tone(698.46f, 140, 0.40f);
+        // Gentle soft double-tone alert (low current draw to prevent 3.3V power dip): A5 (880Hz) -> F5 (698Hz)
+        play_tone(880.0f, 60, 0.15f);
+        delay(20);
+        play_tone(698.46f, 80, 0.18f);
     }
 
     void triggerOverdueAlert() {

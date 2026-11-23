@@ -33,7 +33,7 @@ extern volatile int32_t g_mic_s0;
 extern volatile int32_t g_mic_s1;
 extern volatile int32_t g_mic_max_raw;
 
-#define VOICE_RAM_BUFFER_MAX (64 * 1024) // 64KB = 2.0s audio buffer
+#define VOICE_RAM_BUFFER_MAX (32 * 1024) // 32KB = 1.0s audio buffer (frees 32KB SRAM for FreeRTOS)
 static uint8_t s_voice_ram_buffer[VOICE_RAM_BUFFER_MAX];
 
 inline void init_i2s_speaker() {

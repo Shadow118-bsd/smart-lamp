@@ -73,7 +73,9 @@ inline void draw_menu_screen() {
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
     display.setTextWrap(false);
-    display.ssd1306_command(SSD1306_SETSTARTLINE | 0x00); // 0x40: 1-byte hardware lock Start Line to 0
+    display.ssd1306_command(SSD1306_DISPLAYALLON_RESUME); // 0xA4: Force release from stray 0xA5 white screen latch
+    display.ssd1306_command(SSD1306_DEACTIVATE_SCROLL);    // 0x2E: Force kill any stray continuous scrolling/jumping
+    display.ssd1306_command(SSD1306_SETSTARTLINE | 0x00);  // 0x40: 1-byte hardware lock Start Line to 0
 
     // Header (y = 0..9)
     display.setTextSize(1);
@@ -203,7 +205,9 @@ inline void update_oled_display() {
     display.setTextColor(SSD1306_WHITE);
     display.setTextWrap(false); // Prevent stray overflow characters from jumping rows and corrupting layout
 
-    display.ssd1306_command(SSD1306_SETSTARTLINE | 0x00); // 0x40: 1-byte hardware lock Start Line to 0
+    display.ssd1306_command(SSD1306_DISPLAYALLON_RESUME); // 0xA4: Force release from stray 0xA5 white screen latch
+    display.ssd1306_command(SSD1306_DEACTIVATE_SCROLL);    // 0x2E: Force kill any stray continuous scrolling/jumping
+    display.ssd1306_command(SSD1306_SETSTARTLINE | 0x00);  // 0x40: 1-byte hardware lock Start Line to 0
 
     // -------------------------------------------------------------
     // Header (y = 0): Live Lamp State + "WF" + "MS" + "CCT" + Battery Status
@@ -301,7 +305,7 @@ inline void update_oled_display() {
         if (d_cm < 25.0f) {
             // Flash warning if posture is too close (<25cm hunching alert)
             if ((millis() / 300) % 2 == 0) {
-                display.print(F("[CUI SAT!]"));
+                display.print(F("[CUI SAT! ]"));
             } else {
                 display.print(F("[CANH BAO]"));
             }

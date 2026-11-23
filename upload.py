@@ -25,35 +25,19 @@ BOOT_APP0 = r"C:\Users\buith\.platformio\packages\framework-arduinoespressif32\t
 
 
 def trigger_bootloader(port):
-    print(f"[*] Kích hoạt Bootloader qua cổng {port}...")
+    print(f"[*] Kích hoạt Bootloader tự động qua cổng {port} (1200 Baud Touch)...")
     try:
         import serial
-        s = serial.Serial(port, 115200, timeout=0.5, write_timeout=2.0)
-        s.dtr = True
-        s.rts = True
-        time.sleep(0.1)
-        s.reset_input_buffer()
-        s.write(b"\n[REBOOT_BOOTLOADER]\n")
-        s.flush()
-        # Hardware USB-Serial-JTAG reset pulse
-        s.setRTS(False)
-        s.setDTR(False)
-        time.sleep(0.05)
-        s.setDTR(True)
-        s.setRTS(False)
-        time.sleep(0.05)
-        s.setRTS(True)
-        s.setDTR(False)
-        s.setRTS(True)
-        time.sleep(0.05)
-        s.setDTR(False)
-        s.setRTS(False)
-        time.sleep(0.5)
+        # 1200 Baud Touch: Chuẩn phần cứng ESP32-S3 USB-Serial/JTAG để tự động reset vào ROM Bootloader
+        s = serial.Serial(port, 1200)
+        time.sleep(0.15)
         s.close()
         time.sleep(1.0)
-        print("✅ Đã gửi tín hiệu chuyển sang chế độ Bootloader!")
+        print("✅ Đã kích hoạt 1200 Baud Touch thành công!")
+        return True
     except Exception as e:
-        print(f"[!] Chú ý khi kích hoạt bootloader qua Serial: {e}")
+        print(f"[!] Chú ý khi kích hoạt 1200 Baud Touch: {e}")
+        return False
 
 
 def main():
@@ -69,18 +53,22 @@ def main():
         sys.exit(1)
 
     # 2. Nạp flash trực tiếp qua USB-Serial-JTAG
-    print("\n[*] [2/2] Đang nạp firmware vào ESP32-S3 qua cổng " + PORT + "...")
+    print("\n[*] [2/2] Chuẩn bị nạp firmware vào ESP32-S3 qua cổng " + PORT + "...")
     bootloader = os.path.join(BUILD_DIR, "bootloader.bin")
     partitions = os.path.join(BUILD_DIR, "partitions.bin")
     firmware = os.path.join(BUILD_DIR, "firmware.bin")
+
+    # Kích hoạt Bootloader tự động qua Serial phần mềm trước để không cần bấm nút vật lý
+    trigger_bootloader(PORT)
+    time.sleep(0.5)
 
     cmd = [
         sys.executable, ESPTOOL_PY,
         "--chip", "esp32s3",
         "--port", PORT,
         "--baud", "460800",
-        "--connect-attempts", "2",
-        "--before", "usb_reset",
+        "--connect-attempts", "3",
+        "--before", "no_reset",
         "--after", "watchdog_reset",
         "write_flash", "-z",
         "--flash_mode", "dio",
@@ -94,10 +82,9 @@ def main():
 
     res_flash = subprocess.run(cmd, text=True)
     if res_flash.returncode != 0:
-        print("\n[!] Thử lại với cơ chế kích hoạt phần mềm...")
-        trigger_bootloader(PORT)
+        print("\n[!] Thử lại với cơ chế USB Reset chuẩn...")
         cmd_fallback = list(cmd)
-        cmd_fallback[cmd_fallback.index("--before") + 1] = "no_reset"
+        cmd_fallback[cmd_fallback.index("--before") + 1] = "usb_reset"
         res_flash = subprocess.run(cmd_fallback, text=True)
 
     if res_flash.returncode != 0:

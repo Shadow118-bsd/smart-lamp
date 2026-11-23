@@ -375,7 +375,7 @@ private:
     static volatile uint8_t s_rotary_fsm_state;
     static LightingManager* s_instance;
 
-    static void isr_rotary_change() {
+    static void ARDUINO_ISR_ATTR isr_rotary_change() {
         uint8_t pinstate = (digitalRead(PIN_ROTARY_CLK) << 1) | digitalRead(PIN_ROTARY_DT);
         s_rotary_fsm_state = ROTARY_TABLE[s_rotary_fsm_state & 0x0F][pinstate];
         uint8_t result = s_rotary_fsm_state & 0x30;
