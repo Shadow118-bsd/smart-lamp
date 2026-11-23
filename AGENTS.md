@@ -57,3 +57,52 @@
 * When implementing future features (e.g., Rotary Encoder, Voice recognition commands, LED PWM dimming/CCT, Web UI themes):
   * **Access sensors exclusively through `sensors_manager` public getters** (`sensors.getDistanceCm()`, `sensors.getTemperature()`, etc.).
   * **NEVER modify or delete `sensors_manager.h`**.
+
+---
+
+## 🔒 IMMUTABLE HARDWARE & FIRMWARE LOCK: OLED SSD1306 DISPLAY SUBSYSTEM (MODULE 2)
+
+> **CRITICAL INSTRUCTION FOR ALL AI ASSISTANTS / DEVELOPERS:**
+> The OLED SSD1306 display configuration, hardware commands, refresh cadences, line anchoring, layout bounds, and task yielding parameters have been fully stabilized, bench-tested, and locked.
+> **DO NOT ALTER, REFACTOR, OR OVERWRITE THESE CONFIGURATIONS UNDER ANY CIRCUMSTANCES UNLESS THE USER EXPLICITLY REQUESTS TO CHANGE THE OLED DISPLAY.**
+
+---
+
+### 1. Locked Display Files & Encapsulation
+* The OLED display logic is strictly encapsulated in `src/ui/oled_dashboard.h`.
+* **NEVER modify or delete `src/ui/oled_dashboard.h`**.
+* All interactions (knob rotations, settings adjustments, toast status) must be rendered **INLINE** at Header (Line 0) and info lines.
+* **DO NOT re-enable `draw_save_toast()`** or full-screen popup overlays in `update_oled_display()`, as full-screen boxes create an intrusive "white curtain" appearance.
+
+---
+
+### 2. Mandatory Anti-Jitter & Hardware Anchoring Invariants
+* **Hardware Line Anchor:** `display.ssd1306_command(SSD1306_SETSTARTLINE | 0x00);` (Command `0x40`) MUST be issued before every render in both `update_oled_display()` and `draw_menu_screen()`. This prevents internal SSD1306 line register drift from jittering the screen.
+* **Text Wrap Disabled:** `display.setTextWrap(false);` MUST be kept active. String overflows must never wrap to lower rows or displace neighboring lines.
+* **I2C Clock Speed:** MUST remain locked at **100kHz** (`100000`). NEVER increase to 400kHz, as 400kHz corrupts shared bus communications with the VL53L0X ToF sensor and drops GDDRAM data bytes.
+* **Wire Re-initialization Guard:** `display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR, false, false)` MUST pass `reset=false, periphBegin=false` to prevent resetting the shared I2C bus while other sensors are communicating.
+
+---
+
+### 3. Screen Refresh Cadence & FreeRTOS Scheduling Guard
+* **Refresh Rates:**
+  * Active interaction (knob rotating / menu navigation): **100ms** (~10 FPS).
+  * Idle state: **200ms** (5 FPS smooth cadence).
+* **Core Execution & Audio Yielding:**
+  * `update_oled_display()` runs on **Core 1** within `loop()`.
+  * `mic_stream_task` runs on **Core 1** with **Priority 1** (equal priority to `loop()`, matching the core where the I2S driver is installed).
+  * `mic_stream_task` MUST execute `vTaskDelay(pdMS_TO_TICKS(4))` after every DMA audio processing block to yield CPU to `loop()` and `display.display()`. **NEVER remove this delay!** Removing it causes 100% CPU starvation, dropped I2C packets, and watchdog timeouts.
+
+---
+
+### 4. Page 7 Progress Bar Geometry Guard
+* The study timer progress bar is strictly confined to **Page 7** ($y = 56 \dots 63$).
+* Frame bounding box: `(x=0, y=56, width=96, height=7)`.
+* Inner progress fill: `(x=1, y=57, width=progress_w, height=5)`.
+* Counter text: `(x=100, y=56)`.
+* **DO NOT change these coordinates.** Moving or resizing the progress bar will cause vertical row jumping or overflow off the screen.
+
+---
+
+### 5. Automated Verification
+* Run `python tests/run_all_tests.py` or `python -m unittest tests/test_oled_display.py` before making any commits. All 17 OLED regression tests and lock integrity assertions must pass 100%.
