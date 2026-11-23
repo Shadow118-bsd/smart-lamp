@@ -61,10 +61,10 @@ inline void init_i2s_speaker() {
         i2s_set_pin(I2S_NUM_1, &pin_config);
         i2s_zero_dma_buffer(I2S_NUM_1);
 
-        // Standard 20mA drive strength: crisp 512kHz BCLK edges on DuPont jumper wires without 40mA crosstalk
-        gpio_set_drive_capability((gpio_num_t)PIN_I2S_BCLK, GPIO_DRIVE_CAP_2);
-        gpio_set_drive_capability((gpio_num_t)PIN_I2S_LRC, GPIO_DRIVE_CAP_2);
-        gpio_set_drive_capability((gpio_num_t)PIN_I2S_DIN, GPIO_DRIVE_CAP_2);
+        // Ensure strong high-fidelity drive capability for I2S clocks & data on jumper wires
+        gpio_set_drive_capability((gpio_num_t)PIN_I2S_BCLK, GPIO_DRIVE_CAP_3);
+        gpio_set_drive_capability((gpio_num_t)PIN_I2S_LRC, GPIO_DRIVE_CAP_3);
+        gpio_set_drive_capability((gpio_num_t)PIN_I2S_DIN, GPIO_DRIVE_CAP_3);
 
         i2s_start(I2S_NUM_1);
         g_speaker_online = true;
