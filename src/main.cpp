@@ -130,6 +130,9 @@ void handle_serial_char(char c) {
             } else if (cmd == "CHECK_MIC") {
                 Serial.printf("[MIC_CHECK] res=%d, bytes=%u, peak=%d, max_raw=%ld, s0=%ld, s1=%ld\n",
                               g_mic_last_res, g_mic_last_bytes_read, (int)g_mic_last_peak, (long)g_mic_max_raw, (long)g_mic_s0, (long)g_mic_s1);
+            } else if (cmd == "[RESET_OLED]" || cmd == "RESET_OLED" || cmd == "REINIT_OLED") {
+                init_oled_display();
+                Serial.println(F("[OLED] Re-initialized SSD1306 via command."));
             } else if (cmd == "[CAPTURE_OLED]" || cmd == "DUMP_OLED" || cmd == "CAPTURE_OLED") {
                 uint8_t* buf = display.getBuffer();
                 if (buf) {
@@ -141,11 +144,9 @@ void handle_serial_char(char c) {
                     Serial.println(F("[OLED_FRAME_ERROR:NULL_BUFFER]"));
                 }
             } else if (cmd == "[ENTER_BOOTLOADER]" || cmd == "BOOTLOADER" || cmd == "[REBOOT_BOOTLOADER]") {
-                Serial.println("[SYSTEM] Switching USB and entering ROM Bootloader Mode...");
+                Serial.println("[SYSTEM] Rebooting...");
                 Serial.flush();
                 delay(50);
-                // Hardware register to force ESP32-S3 ROM into Download Boot mode on reboot
-                REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
                 esp_restart();
             }
             s_cmd_len = 0;

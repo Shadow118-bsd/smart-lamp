@@ -76,6 +76,12 @@ inline void draw_menu_screen() {
     display.ssd1306_command(SSD1306_DISPLAYALLON_RESUME); // 0xA4: Force release from stray 0xA5 white screen latch
     display.ssd1306_command(SSD1306_DEACTIVATE_SCROLL);    // 0x2E: Force kill any stray continuous scrolling/jumping
     display.ssd1306_command(SSD1306_SETSTARTLINE | 0x00);  // 0x40: 1-byte hardware lock Start Line to 0
+    display.ssd1306_command(SSD1306_SETDISPLAYOFFSET);     // 0xD3: Reset vertical display offset to 0
+    display.ssd1306_command(0x00);
+    display.ssd1306_command(SSD1306_SETCOMPINS);           // 0xDA: Hardware COM Pins Configuration
+    display.ssd1306_command(0x12);                         // 0x12: Alternative COM Pin config (128x64) - Kills interleaved double screen!
+    display.ssd1306_command(SSD1306_SETMULTIPLEX);         // 0xA8: 64 MUX
+    display.ssd1306_command(0x3F);
 
     // Header (y = 0..9)
     display.setTextSize(1);
@@ -208,6 +214,12 @@ inline void update_oled_display() {
     display.ssd1306_command(SSD1306_DISPLAYALLON_RESUME); // 0xA4: Force release from stray 0xA5 white screen latch
     display.ssd1306_command(SSD1306_DEACTIVATE_SCROLL);    // 0x2E: Force kill any stray continuous scrolling/jumping
     display.ssd1306_command(SSD1306_SETSTARTLINE | 0x00);  // 0x40: 1-byte hardware lock Start Line to 0
+    display.ssd1306_command(SSD1306_SETDISPLAYOFFSET);     // 0xD3: Reset vertical display offset to 0
+    display.ssd1306_command(0x00);
+    display.ssd1306_command(SSD1306_SETCOMPINS);           // 0xDA: Hardware COM Pins Configuration
+    display.ssd1306_command(0x12);                         // 0x12: Alternative COM Pin config (128x64) - Kills interleaved double screen!
+    display.ssd1306_command(SSD1306_SETMULTIPLEX);         // 0xA8: 64 MUX
+    display.ssd1306_command(0x3F);
 
     // -------------------------------------------------------------
     // Header (y = 0): Live Lamp State + "WF" + "MS" + "CCT" + Battery Status

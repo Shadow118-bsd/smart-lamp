@@ -28,15 +28,15 @@ def trigger_bootloader(port):
     print(f"[*] Kích hoạt Bootloader tự động qua cổng {port} (1200 Baud Touch)...")
     try:
         import serial
-        # 1200 Baud Touch: Chuẩn phần cứng ESP32-S3 USB-Serial/JTAG để tự động reset vào ROM Bootloader
+        # 1200 Baud Touch: Chuẩn phần cứng Espressif USB-Serial/JTAG để chip tự động vào Bootloader
         s = serial.Serial(port, 1200)
         time.sleep(0.15)
         s.close()
-        time.sleep(1.0)
+        time.sleep(1.2)
         print("✅ Đã kích hoạt 1200 Baud Touch thành công!")
         return True
     except Exception as e:
-        print(f"[!] Chú ý khi kích hoạt 1200 Baud Touch: {e}")
+        print(f"[!] Chú ý khi kích hoạt Bootloader: {e}")
         return False
 
 
