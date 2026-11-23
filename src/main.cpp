@@ -127,6 +127,8 @@ void handle_serial_char(char c) {
                 process_control_command(cmd);
             } else if (cmd == "PLAY_CHIME" || cmd == "TEST_AUDIO") {
                 play_startup_chime();
+            } else if (cmd == "PLAY_VOICE" || cmd == "TEST_VOICE") {
+                play_boot_voice();
             } else if (cmd == "CHECK_MIC") {
                 Serial.printf("[MIC_CHECK] res=%d, bytes=%u, peak=%d, max_raw=%ld, s0=%ld, s1=%ld\n",
                               g_mic_last_res, g_mic_last_bytes_read, (int)g_mic_last_peak, (long)g_mic_max_raw, (long)g_mic_s0, (long)g_mic_s1);
