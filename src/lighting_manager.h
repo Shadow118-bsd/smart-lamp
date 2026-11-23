@@ -49,17 +49,27 @@ public:
     static const uint8_t PIN_ROTARY_SW  = 43; // KY-040 SW (TX pin on ESP32-S3 SuperMini)
 
     // Hardware PWM Timer Configuration (LEDC)
-    static const uint32_t PWM_FREQ     = 5000; // 5kHz Anti-Flicker & Camera safe
+    static const uint32_t PWM_FREQ     = 20000; // 20kHz Ultrasonic (Anti-EMI, Anti-Mic Interference, Camera safe)
     static const uint8_t  PWM_RES      = 10;   // 10-bit resolution (0..1023)
     static const uint32_t PWM_MAX_DUTY = 1023;
-    static const uint32_t PWM_MIN_DUTY = 46;   // Hardware turn-on threshold (PC817 / LR7843 / LED Vf) to eliminate deadzone
+    static const uint32_t PWM_MIN_DUTY = 80;   // Hardware turn-on threshold (PC817 / LR7843 / LED Vf) calibrated to eliminate deadzone (was 46, now 80)
     static const uint8_t  PWM_CH_WARM  = 2;    // LEDC Channel 2
     static const uint8_t  PWM_CH_COOL  = 3;    // LEDC Channel 3
 
     // 6 Ergonomic / Clinical Lighting Presets
     static const int MODE_COUNT = 6;
 
+    enum ToastType {
+        TOAST_NONE = 0,
+        TOAST_QUICK_BRIGHTNESS,
+        TOAST_POWER_ON,
+        TOAST_POWER_OFF,
+        TOAST_SETTINGS_SAVED,
+        TOAST_BATTERY_RESET
+    };
+
     typedef void (*ToneCallback)(float freq_hz, uint32_t duration_ms, float volume);
+    typedef void (*ResetCallback)();
 
     LightingManager()
         : m_brightness(0),
@@ -69,20 +79,24 @@ public:
           m_menu_active(false),
           m_menu_cursor(0),
           m_is_quick_adjust(false),
+          m_toast_type(TOAST_NONE),
           m_show_toast_until(0),
           m_oled_need_refresh(true),
           m_tone_cb(nullptr),
+          m_reset_cb(nullptr),
           m_btn_last_raw(HIGH),
           m_btn_press_start(0),
           m_btn_is_down(false),
           m_btn_long_fired(false),
+          m_btn_vlong_fired(false),
           m_btn_last_change(0)
     {
         s_instance = this;
     }
 
-    void begin(ToneCallback tone_cb = nullptr) {
+    void begin(ToneCallback tone_cb = nullptr, ResetCallback reset_cb = nullptr) {
         m_tone_cb = tone_cb;
+        m_reset_cb = reset_cb;
 
         Serial.println(F("[LIGHTING] Initializing Dual-Channel LED PWM & Rotary Encoder..."));
 
@@ -111,7 +125,7 @@ public:
         m_brightness = 0;
         applyPwm();
 
-        Serial.printf("[LIGHTING] ONLINE! WARM=GPIO%d, COOL=GPIO%d (5kHz 10-bit) | NVS Mode=%d, CCT=%dK, SavedBr=%d%%\n",
+        Serial.printf("[LIGHTING] ONLINE! WARM=GPIO%d, COOL=GPIO%d (20kHz 10-bit) | NVS Mode=%d, CCT=%dK, SavedBr=%d%%\n",
                       PIN_LED_WARM, PIN_LED_COOL, m_mode, m_cct, m_saved_brightness);
     }
 
@@ -140,20 +154,27 @@ public:
                 m_btn_is_down = true;
                 m_btn_press_start = now;
                 m_btn_long_fired = false;
+                m_btn_vlong_fired = false;
             } else {
                 // Button Released (Check for Short Click)
-                if (m_btn_is_down && !m_btn_long_fired) {
+                if (m_btn_is_down && !m_btn_long_fired && !m_btn_vlong_fired) {
                     onButtonClick();
                 }
                 m_btn_is_down = false;
+                m_btn_long_fired = false;
+                m_btn_vlong_fired = false;
             }
         }
 
-        // 3. Process Long Press (>= 1000ms / 1.0s)
-        if (m_btn_is_down && !m_btn_long_fired) {
-            if (now - m_btn_press_start >= 1000) {
+        // 3. Process Long Press (>= 1000ms / 1.0s) & Very Long Press (>= 3000ms / 3.0s)
+        if (m_btn_is_down) {
+            if (!m_btn_long_fired && (now - m_btn_press_start >= 1000)) {
                 m_btn_long_fired = true;
                 onButtonLongPress();
+            }
+            if (!m_btn_vlong_fired && (now - m_btn_press_start >= 3000)) {
+                m_btn_vlong_fired = true;
+                onButtonVeryLongPress();
             }
         }
     }
@@ -206,6 +227,7 @@ public:
             applyPwm();
 
             m_is_quick_adjust = false;
+            m_toast_type = TOAST_POWER_OFF;
             m_show_toast_until = millis() + 1000;
             m_oled_need_refresh = true;
 
@@ -213,10 +235,11 @@ public:
             Serial.printf("[LIGHTING] POWER OFF (Saved Brightness: %d%%)\n", m_saved_brightness);
         } else {
             // Lamp is currently OFF -> TURN ON
-            m_brightness = (m_saved_brightness > 0) ? m_saved_brightness : 80;
+            m_brightness = (m_saved_brightness >= 40) ? m_saved_brightness : 80;
             applyPwm();
 
             m_is_quick_adjust = false;
+            m_toast_type = TOAST_POWER_ON;
             m_show_toast_until = millis() + 1000;
             m_oled_need_refresh = true;
 
@@ -231,9 +254,11 @@ public:
         if (power == 0) {
             if (m_brightness > 0) m_saved_brightness = m_brightness;
             m_brightness = 0;
+            m_toast_type = TOAST_POWER_OFF;
         } else {
             m_brightness = constrain(brightness, 1, 100);
             m_saved_brightness = m_brightness;
+            m_toast_type = TOAST_POWER_ON;
         }
         m_cct = constrain(cct, 2700, 6500);
         m_mode = constrain(mode, 0, MODE_COUNT - 1);
@@ -242,10 +267,14 @@ public:
 
         if (commitNvs) {
             saveToNvs();
+            m_toast_type = TOAST_SETTINGS_SAVED;
+            m_show_toast_until = millis() + 1200;
+        } else {
+            // Programmatic or automatic sensor reflex: do not obstruct OLED dashboard with toast
+            m_show_toast_until = 0;
         }
 
         m_is_quick_adjust = false;
-        m_show_toast_until = millis() + 1500;
         m_oled_need_refresh = true;
 
         Serial.printf("[LIGHTING] SET STATE: Pwr=%d, Br=%d%%, CCT=%dK, Mode=%d (NVS Commit: %s)\n",
@@ -253,6 +282,14 @@ public:
     }
 
     // Flash NVS Non-Volatile Persistence
+    void capBrightness(int max_br) {
+        if (m_brightness > max_br) {
+            m_brightness = max_br;
+            applyPwm();
+            m_oled_need_refresh = true;
+        }
+    }
+
     void loadFromNvs() {
         m_prefs.begin("smart_lamp", false);
         m_mode = m_prefs.getInt("mode", 0);
@@ -287,6 +324,7 @@ public:
     bool isMenuActive() const { return m_menu_active; }
     int getMenuCursor() const { return m_menu_cursor; }
     bool isQuickAdjust() const { return m_is_quick_adjust; }
+    ToastType getToastType() const { return m_toast_type; }
     unsigned long getShowToastUntil() const { return m_show_toast_until; }
     bool needDisplayRefresh() const { return m_oled_need_refresh; }
     void clearDisplayRefresh() { m_oled_need_refresh = false; }
@@ -314,10 +352,13 @@ private:
     bool m_menu_active;
     int  m_menu_cursor; // 0: Độ sáng, 1: Nhiệt màu, 2: Chế độ
     bool m_is_quick_adjust;
+    ToastType m_toast_type;
     unsigned long m_show_toast_until;
     bool m_oled_need_refresh;
 
     ToneCallback m_tone_cb;
+    ResetCallback m_reset_cb;
+    bool m_btn_vlong_fired;
     Preferences  m_prefs;
 
     // Button Debounce & Timing
@@ -374,6 +415,7 @@ private:
             // Ở trong Menu: Nhấn giữ 1s -> Lưu NVS vĩnh viễn & Thoát Menu
             m_menu_active = false;
             m_is_quick_adjust = false;
+            m_toast_type = TOAST_SETTINGS_SAVED;
             m_show_toast_until = millis() + 1200; // Toast xác nhận 1.2s
 
             saveToNvs();
@@ -391,6 +433,26 @@ private:
         }
     }
 
+    // Thao tác Very Long Press (>= 3.0s): Calibrate pin 100% / Reset bộ đếm xả pin
+    void onButtonVeryLongPress() {
+        m_menu_active = false;
+        m_is_quick_adjust = false;
+        m_toast_type = TOAST_BATTERY_RESET;
+        m_show_toast_until = millis() + 1800; // Toast thông báo 1.8s
+        m_oled_need_refresh = true;
+
+        if (m_reset_cb) {
+            m_reset_cb();
+        }
+
+        if (m_tone_cb) {
+            m_tone_cb(1500.0f, 60, 0.25f);
+            delay(30);
+            m_tone_cb(2000.0f, 120, 0.25f);
+        }
+        Serial.println(F("[ROTARY] VERY LONG PRESS (3s) -> BATTERY DISCHARGE TEST RESET / FULL CALIBRATION!"));
+    }
+
     // Thao tác Xoay núm vặn
     void onRotaryTurn(int dir) {
         if (!m_menu_active) {
@@ -406,6 +468,7 @@ private:
 
             applyPwm();
             m_is_quick_adjust = true;
+            m_toast_type = TOAST_QUICK_BRIGHTNESS;
             m_show_toast_until = millis() + 900; // Toast 900ms
             m_oled_need_refresh = true;
 

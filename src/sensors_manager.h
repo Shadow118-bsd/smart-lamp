@@ -43,6 +43,7 @@ public:
           m_motion_detected(false),
           m_presence(false),
           m_consecutive_8190(0),
+          m_consecutive_tof_timeouts(0),
           m_empty_desk_start_ms(0),
           m_session_start_ms(0),
           m_last_motion_ms(0),
@@ -76,7 +77,7 @@ public:
 
         // 3. Initialize VL53L0X Distance Sensor (Standard Desk Profile 3cm - 120cm)
         m_tof.setBus(m_wire);
-        m_tof.setTimeout(500);
+        m_tof.setTimeout(500); // 500ms timeout: Tolerates SSD1306 OLED frame transfers (~95ms) on shared I2C bus
         if (m_tof.init()) {
             m_tof_online = true;
             // Standard timing budget (50ms) for stable desk sensing without saturating at close range (<20cm)
@@ -133,25 +134,37 @@ public:
                 bool timed_out = m_tof.timeoutOccurred();
 
                 if (timed_out || dist_mm == 65535) {
-                    // Ignore transient I2C timeouts
+                    // Ignore transient I2C frame delays (e.g. during SSD1306 OLED refresh on shared 100kHz I2C bus)
+                    m_consecutive_tof_timeouts++;
+                    if (m_consecutive_tof_timeouts >= 20) {
+                        // Real I2C deadlock (>1.2s of continuous timeout): recover continuous ranging
+                        m_tof.stopContinuous();
+                        delay(5);
+                        m_tof.startContinuous(50);
+                        m_consecutive_tof_timeouts = 0;
+                        Serial.println(F("[VL53L0X] Recovery: Reset continuous mode after sustained I2C deadlock!"));
+                    }
                 } else if (dist_mm == 0 || dist_mm < 35) {
-                    // Touching lens or facedown on table (< 3.5cm)
+                    // Touching lens or facedown on table (< 3.5cm) -> Instant clamp to 1.0cm [CUI SAT!]
+                    m_consecutive_tof_timeouts = 0;
                     m_consecutive_8190 = 0;
                     m_raw_distance_cm = 1.0f;
-                    m_distance_cm = (0.50f * 1.0f) + (0.50f * m_distance_cm);
+                    m_distance_cm = 1.0f;
                 } else if (dist_mm >= 8190) {
+                    m_consecutive_tof_timeouts = 0;
                     m_consecutive_8190++;
+
                     // 8190/8191 occurs when:
                     // 1) Target out of range / open space / sky (dist > 1.2m)
                     // 2) Target abruptly withdrawn into open air
                     // 3) Momentary head turn or hand gesture dropout
 
-                    if (m_consecutive_8190 < 5) {
-                        // Hold previous distance for first ~300ms (up to 4 frames)
+                    if (m_consecutive_8190 < 6) {
+                        // Hold previous distance for first ~300ms (up to 5 frames)
                         // to bridge transient angle dropouts or quick gestures.
                         // DO NOT clamp to 1.0cm!
                     } else {
-                        // Sustained 8190 (>= 5 frames, > 300ms):
+                        // Sustained 8190 (>= 6 frames, > 300ms):
                         // Empty desk, open air / pointed at sky, or target withdrawn.
                         // Smoothly and promptly ramp to 120.0cm [ROI BAN]
                         m_raw_distance_cm = 120.0f;
@@ -159,6 +172,7 @@ public:
                     }
                 } else {
                     // Valid measurement in millimeters (35mm to 1200mm)
+                    m_consecutive_tof_timeouts = 0;
                     m_consecutive_8190 = 0;
                     m_raw_distance_cm = dist_mm / 10.0f;
                     // Responsive filter: 60% new value, 40% history
@@ -321,6 +335,7 @@ private:
     bool m_presence;
 
     uint8_t m_consecutive_8190;
+    uint8_t m_consecutive_tof_timeouts;
     unsigned long m_empty_desk_start_ms;
     unsigned long m_session_start_ms;
     unsigned long m_last_motion_ms;

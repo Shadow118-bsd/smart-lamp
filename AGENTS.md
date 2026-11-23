@@ -31,10 +31,9 @@
   * **DO NOT** enable Long-Range mode (`setSignalRateLimit(0.1)` or `VcselPeriodPreRange = 18`), as this saturates close-range targets ($< 20\text{cm}$) and produces false error `8190`.
 * **Anti-Spiking Hysteresis Filter:**
   * When `dist_mm < 35` or `0`: Hand touching / very close $\rightarrow$ clamp to `1.0cm` (`[CUI SAT!]`).
-  * When `dist_mm >= 8190` (Phase error / Blind zone / Angle dropout):
-    * If previous distance was $< 20.0\text{cm}$: Hand is inside $< 3.5\text{cm}$ blind zone $\rightarrow$ clamp to `1.0cm`.
-    * If previous distance was $< 60.0\text{cm}$ and error persists $< 20$ frames ($< 1.2\text{s}$): **HOLD previous distance**. DO NOT ramp up to 120cm!
-    * If error persists $\ge 20$ frames ($> 1.2\text{s}$): User truly left desk $\rightarrow$ gently drift to `120.0cm` (`[ROI BAN]`).
+  * When `dist_mm >= 8190` (Phase error / Target out of range > 1.2m / Hand abruptly withdrawn / Angle dropout):
+    * If error persists $< 6$ frames ($< 300\text{ms}$): **HOLD previous distance** to bridge transient gestures or quick head turns. **DO NOT clamp to 1.0cm!**
+    * If error persists $\ge 6$ frames ($> 300\text{ms}$): Target withdrawn / empty desk $\rightarrow$ smoothly ramp to `120.0cm` (`[ROI BAN]`).
   * When `dist_mm` is valid ($35\text{mm} \dots 1200\text{mm}$):
     * `g_distance_cm = (0.60f * raw_cm) + (0.40f * g_distance_cm);`
 

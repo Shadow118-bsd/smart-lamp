@@ -14,7 +14,7 @@ import math
 import unittest
 
 PWM_MAX_DUTY = 1023
-PWM_MIN_DUTY = 46
+PWM_MIN_DUTY = 80
 
 def calculate_pwm(brightness: int, cct: int):
     """Exact replica of LightingManager::applyPwm() logic."""
@@ -206,7 +206,7 @@ class TestLightingModule3(unittest.TestCase):
         self.assertAlmostEqual(c_50, expected_channel_50, delta=2)
         self.assertTrue(total_duty_50 < 350, "Gamma 2.2 must give smooth low-luminance scaling")
 
-        # Hardware Deadzone Verification: 5% brightness must be >= PWM_MIN_DUTY (46) so LEDs turn on
+        # Hardware Deadzone Verification: 5% brightness must be >= PWM_MIN_DUTY (80) so LEDs turn on
         w_5, c_5 = calculate_pwm(5, 2700)
         self.assertTrue(w_5 >= PWM_MIN_DUTY, "5% brightness must overcome hardware turn-on threshold")
         self.assertEqual(c_5, 0)

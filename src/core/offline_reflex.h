@@ -1,0 +1,128 @@
+#pragma once
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include "../sensors_manager.h"
+#include "../lighting_manager.h"
+#include "../audio/audio_subsystem.h"
+
+/*
+ * ======================================================================================
+ *   SMART DESK LAMP — EDGE-FIRST OFFLINE REFLEX ENGINE (MODULE 2 - FEATURE 2)
+ *   Executes deterministic, low-latency C++ reflex behaviors on the ESP32-S3
+ *   when local Wi-Fi or PC server is disconnected / powered off:
+ *     1. Posture Alert (<25cm hunching for >3s) -> Local audio alert & OLED warning
+ *     2. 45-Min Study Overdue Alert -> Local triple-chime rest alert
+ *     3. Adaptive Dark Arrival -> Auto-turns on light if room is dark (<50 Lux)
+ *     4. Zero-freeze fallback -> All physical buttons and sensors operate 100% locally
+ * ======================================================================================
+ */
+
+extern SensorsManager sensors;
+extern LightingManager lighting;
+
+class OfflineReflexEngine {
+public:
+    OfflineReflexEngine()
+        : m_is_offline(false),
+          m_last_hunch_alert_ms(0),
+          m_hunch_start_ms(0),
+          m_last_overdue_alert_ms(0),
+          m_prev_presence(false),
+          m_last_server_heartbeat_ms(0) {}
+
+    void begin() {
+        m_last_server_heartbeat_ms = millis();
+        m_prev_presence = sensors.isPresence();
+        Serial.println(F("[OFFLINE_REFLEX] Edge-first Reflex Engine ONLINE!"));
+    }
+
+    void recordServerHeartbeat() {
+        m_last_server_heartbeat_ms = millis();
+        m_is_offline = false;
+    }
+
+    bool isOffline() const {
+        return m_is_offline;
+    }
+
+    void update() {
+        unsigned long now = millis();
+
+        // 1. Evaluate Network Health: Offline if Wi-Fi down or no server packet for > 8s
+        bool wifi_down = (WiFi.status() != WL_CONNECTED);
+        bool server_silent = (now - m_last_server_heartbeat_ms > 8000);
+        m_is_offline = (wifi_down || server_silent);
+
+        // 2. REFLEX #1: Ergonomic Posture Hunching Alert (<25cm for >3 seconds)
+        if (sensors.isTofOnline() && sensors.isPresence()) {
+            float dist = sensors.getDistanceCm();
+            if (dist < 25.0f && dist >= 1.0f) {
+                if (m_hunch_start_ms == 0) {
+                    m_hunch_start_ms = now;
+                } else if (now - m_hunch_start_ms >= 3000) {
+                    // Continuous hunching for > 3 seconds: Alert locally every 10 seconds
+                    if (m_last_hunch_alert_ms == 0 || now - m_last_hunch_alert_ms >= 10000) {
+                        m_last_hunch_alert_ms = now;
+                        triggerHunchAlert();
+                    }
+                }
+            } else {
+                m_hunch_start_ms = 0;
+            }
+        } else {
+            m_hunch_start_ms = 0;
+        }
+
+        // 3. REFLEX #2: Ergonomic Study Overdue Alert (>45 minutes cumulative study)
+        if (sensors.isPresence() && sensors.isOverdue()) {
+            if (m_last_overdue_alert_ms == 0 || now - m_last_overdue_alert_ms >= 120000) { // Remind every 2 minutes
+                m_last_overdue_alert_ms = now;
+                triggerOverdueAlert();
+            }
+        }
+
+        // 4. REFLEX #3: Adaptive Dark Arrival (Auto ON when user sits in dark room < 50 Lux)
+        bool curr_presence = sensors.isPresence();
+        if (curr_presence && !m_prev_presence) {
+            // User just arrived at desk!
+            float ambient_lux = sensors.getLux();
+            if (ambient_lux < 50.0f && lighting.getBrightness() == 0) {
+                // Room is dark and lamp is currently OFF -> Auto Turn ON to Study Mode (80%, 4000K)
+                Serial.printf("[OFFLINE_REFLEX] Dark room arrival (%.1f Lux) -> Auto turn ON lamp!\n", ambient_lux);
+                lighting.setLampState(1, 80, 4000, 0, false); // Dynamic reflex: don't commit flash & don't obscure OLED
+                play_tone(1046.5f, 100, 0.25f); // Gentle arrival chime
+            }
+        }
+        m_prev_presence = curr_presence;
+    }
+
+private:
+    void triggerHunchAlert() {
+        Serial.println(F("[OFFLINE_REFLEX] Posture Alert: User sitting too close (<25cm) -> Playing local chime!"));
+        // Gentle double-tone alert: A5 (880Hz) -> F5 (698Hz)
+        play_tone(880.0f, 100, 0.35f);
+        delay(30);
+        play_tone(698.46f, 140, 0.40f);
+    }
+
+    void triggerOverdueAlert() {
+        Serial.println(F("[OFFLINE_REFLEX] Overdue Alert: 45m study limit reached -> Playing rest chime!"));
+        // Rest suggestion melody: E5 (659Hz) -> G5 (784Hz) -> C6 (1046Hz)
+        play_tone(659.25f, 150, 0.40f);
+        delay(40);
+        play_tone(783.99f, 150, 0.40f);
+        delay(40);
+        play_tone(1046.50f, 280, 0.45f);
+    }
+
+    bool m_is_offline;
+    unsigned long m_last_hunch_alert_ms;
+    unsigned long m_hunch_start_ms;
+    unsigned long m_last_overdue_alert_ms;
+    bool m_prev_presence;
+    unsigned long m_last_server_heartbeat_ms;
+};
+
+// Global extern instance
+extern OfflineReflexEngine offline_reflex;
