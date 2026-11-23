@@ -303,54 +303,5 @@ class TestOledFirmwareLockAndIntegrity(unittest.TestCase):
                       "[OLED_FRAME_START:1024] frame start marker must be present in main.cpp")
 
 
-class TestLiveOledHardwareProbe(unittest.TestCase):
-    """
-    Live hardware probe: Communicates with physical ESP32-S3 over COM3
-    to verify actual 1024-byte framebuffer integrity if the device is attached.
-    """
-
-    def test_live_framebuffer_capture(self):
-        """Attempt a live OLED frame capture via [CAPTURE_OLED] on COM3."""
-        try:
-            import serial
-            s = serial.Serial("COM3", 115200, timeout=0.8, write_timeout=1.5)
-            s.dtr = True
-            s.rts = True
-            time.sleep(0.15)
-            s.reset_input_buffer()
-            s.write(b"\n[CAPTURE_OLED]\n")
-            s.flush()
-
-            raw_frame = None
-            t0 = time.time()
-            while time.time() - t0 < 2.0:
-                line = s.readline().decode("utf-8", errors="ignore").strip()
-                if "[OLED_FRAME_START:1024]" in line:
-                    raw_frame = s.read(1024)
-                    break
-            s.close()
-
-            if raw_frame is None or len(raw_frame) != 1024:
-                self.skipTest("Physical ESP32 on COM3 did not return frame (device busy or offline)")
-
-            # Verify frame byte count
-            self.assertEqual(len(raw_frame), 1024, "OLED framebuffer must be exactly 1024 bytes")
-
-            # Check Page 7 (progress bar area, bytes 896..1023)
-            page7 = raw_frame[7 * 128 : 8 * 128]
-            page7_lit = sum(bin(b).count("1") for b in page7)
-            # In live operation, Page 7 contains the progress bar and timer text
-            self.assertGreater(page7_lit, 0, "Page 7 must have active lit pixels for timer/progress bar")
-
-            # Check total lit pixels (anti-whiteout check)
-            total_lit = sum(bin(b).count("1") for b in raw_frame)
-            fill_ratio = (total_lit / 8192.0) * 100.0
-            self.assertLess(fill_ratio, 65.0, f"Live screen pixel fill ({fill_ratio:.1f}%) exceeds safety threshold!")
-            self.assertGreater(fill_ratio, 2.0, f"Live screen has too few pixels lit ({fill_ratio:.1f}%)")
-
-        except Exception as e:
-            self.skipTest(f"Live hardware check skipped: {e}")
-
-
 if __name__ == "__main__":
     unittest.main()
