@@ -61,10 +61,10 @@ inline void init_i2s_speaker() {
         i2s_set_pin(I2S_NUM_1, &pin_config);
         i2s_zero_dma_buffer(I2S_NUM_1);
 
-        // Use gentle drive strength (5mA) to prevent high-speed I2S BCLK (GPIO10) crosstalk into adjacent I2C SCL/SDA (GPIO9/8)
-        gpio_set_drive_capability((gpio_num_t)PIN_I2S_BCLK, GPIO_DRIVE_CAP_0);
-        gpio_set_drive_capability((gpio_num_t)PIN_I2S_LRC, GPIO_DRIVE_CAP_0);
-        gpio_set_drive_capability((gpio_num_t)PIN_I2S_DIN, GPIO_DRIVE_CAP_0);
+        // Standard 20mA drive strength: crisp 512kHz BCLK edges on DuPont jumper wires without 40mA crosstalk
+        gpio_set_drive_capability((gpio_num_t)PIN_I2S_BCLK, GPIO_DRIVE_CAP_2);
+        gpio_set_drive_capability((gpio_num_t)PIN_I2S_LRC, GPIO_DRIVE_CAP_2);
+        gpio_set_drive_capability((gpio_num_t)PIN_I2S_DIN, GPIO_DRIVE_CAP_2);
 
         i2s_start(I2S_NUM_1);
         g_speaker_online = true;
@@ -373,6 +373,8 @@ inline void play_tone(float freq_hz, uint32_t duration_ms, float volume = 0.5f) 
         i2s_write(I2S_NUM_1, buffer, chunk_samples * 4, &bytes_written, pdMS_TO_TICKS(100));
         samples_generated += chunk_samples;
     }
+    // Wait for DMA tail to drain before zeroing so short chimes (<192ms) actually play audibly
+    delay(min((uint32_t)120, duration_ms));
     i2s_zero_dma_buffer(I2S_NUM_1);
 }
 
