@@ -45,15 +45,23 @@ def main():
     print("  💡 SMART DESK LAMP — TIẾN TRÌNH NẠP CODE TỰ ĐỘNG (ZERO-BUTTON)")
     print("=" * 70)
 
-    # 1. Biên dịch dự án
-    print("\n[*] [1/2] Kiểm tra và biên dịch firmware mới nhất...")
+    # 1. Biên dịch dự án & kiểm tra ngân sách bộ nhớ ESP32-S3 SuperMini
+    print("\n[*] [1/3] Kiểm tra và biên dịch firmware mới nhất...")
     res_build = subprocess.run([sys.executable, "-m", "platformio", "run"], text=True)
     if res_build.returncode != 0:
         print("❌ Lỗi biên dịch code! Hãy kiểm tra lại mã nguồn.")
         sys.exit(1)
 
+    mem_test = os.path.join(os.path.dirname(__file__), "tests", "test_esp32_memory_budget.py")
+    if os.path.exists(mem_test):
+        print("\n[*] Kiểm tra ngân sách RAM/Flash ESP32-S3 SuperMini trước khi nạp...")
+        res_mem = subprocess.run([sys.executable, "-m", "unittest", mem_test], text=True)
+        if res_mem.returncode != 0:
+            print("❌ CẢNH BÁO: Firmware vượt ngưỡng bộ nhớ an toàn của ESP32-S3 SuperMini! Hủy nạp.")
+            sys.exit(1)
+
     # 2. Nạp flash trực tiếp qua USB-Serial-JTAG
-    print("\n[*] [2/2] Chuẩn bị nạp firmware vào ESP32-S3 qua cổng " + PORT + "...")
+    print("\n[*] [2/3] Chuẩn bị nạp firmware vào ESP32-S3 qua cổng " + PORT + "...")
     bootloader = os.path.join(BUILD_DIR, "bootloader.bin")
     partitions = os.path.join(BUILD_DIR, "partitions.bin")
     firmware = os.path.join(BUILD_DIR, "firmware.bin")
@@ -109,13 +117,18 @@ def main():
         print("\n" + "=" * 70)
         print(" 🎉 [SUCCESS] NẠP FIRMWARE THÀNH CÔNG 100%! ĐÈN ĐANG KHỞI ĐỘNG...")
         print("=" * 70)
-        print("\n[*] Đang chờ ESP32 phát âm thanh khởi động và ổn định bus I2C (6 giây)...")
+        print("\n[*] [3/3] Đang chờ ESP32 khởi động & ổn định bus I2C (6 giây)...")
         time.sleep(6.0)
-        print("[*] Đang tự động chụp và phân tích màn hình OLED thời gian thực...")
+        hw_verifier = os.path.join(os.path.dirname(__file__), "tests", "verify_hardware_post_flash.py")
+        if os.path.exists(hw_verifier):
+            print("[*] Đang tự động kiểm tra toàn bộ cảm biến (VL53L0X, BME280, PIR, INA219) & OLED...")
+            res_hw = subprocess.run([sys.executable, hw_verifier, "--port", PORT, "--listen", "4.0"])
+            if res_hw.returncode != 0:
+                print("⚠️ CẢNH BÁO: Phát hiện bất thường phần cứng/cảm biến sau khi nạp code! Hãy kiểm tra bảng trên.")
         mirror_tool = os.path.join(os.path.dirname(__file__), "tools", "capture_oled_mirror.py")
         if os.path.exists(mirror_tool):
-            subprocess.run([sys.executable, mirror_tool, "--frames", "5", "--interval", "0.2"])
-        print("\n✅ Hoàn tất kiểm tra màn hình OLED!")
+            subprocess.run([sys.executable, mirror_tool, "--frames", "3", "--interval", "0.2"])
+        print("\n✅ Hoàn tất nạp firmware và kiểm tra mạch vật lý (Loa & Mic người dùng tự test)!")
     else:
         print("\n❌ Nạp thất bại, mã thoát:", res_flash.returncode)
         sys.exit(1)

@@ -120,4 +120,27 @@
 ---
 
 ### 5. Automated Verification
-* Run `python tests/run_all_tests.py` or `python -m unittest tests/test_oled_display.py` before making any commits. All 17 OLED regression tests and lock integrity assertions must pass 100%.
+* Run `python tests/run_all_tests.py` or `python -m unittest tests/test_oled_display.py` before making any commits. All OLED regression tests and lock integrity assertions must pass 100%.
+
+---
+
+## 🛡️ MANDATORY POST-EDIT & POST-FLASH QUALITY GATES (EVERY CHANGE)
+
+> **CRITICAL INSTRUCTION FOR ALL AI ASSISTANTS / DEVELOPERS:**
+> Whenever adding a new feature or modifying existing firmware code in this repository, you **MUST** execute all 3 gates below before concluding:
+
+1. **Gate 1 — Pin, Circuit & Cross-Module Interference Audit (`tests/test_system_integration_guards.py`):**
+   * Run `python tests/run_all_tests.py` after EVERY code edit.
+   * Verifies zero duplicate GPIO assignments, zero USB (`19/20`)/Flash (`26..32`)/Strapping (`0/45/46`) conflicts, unique I2C addresses, single `Wire.begin()` at `100kHz`, zero `display.display()` calls, atomic OLED shield, Wi-Fi `8.5 dBm` + `setAutoReconnect(false)`, safe speaker alert amplitudes (`<=0.08` / `<=0.15`), zero `portMAX_DELAY` in `i2s_write()`, separated I2S/PWM/UDP resources, `mic_stream_task` Core 1 Priority 1 with `4ms` yield, and zero blocking `delay(>50ms)` in `loop()`.
+2. **Gate 2 — ESP32-S3 SuperMini Memory & Flash Budget Audit (`tests/test_esp32_memory_budget.py`):**
+   * ESP32-S3 SuperMini has **4MB Flash (`no_ota.csv`, 2.0MB `app0`), 320KB internal DRAM, and NO PSRAM**.
+   * Always compile with `python -m platformio run` and confirm **Static DRAM < 60%** (leaving `>= 130KB` free Heap for Wi-Fi AP+STA, WebServer, UDP & FreeRTOS) and **Flash `firmware.bin` < 85%** of `app0`.
+   * Keep large assets (`boot_voice_pcm`, Web HTML UI) in Flash `PROGMEM`, and cap `VOICE_RAM_BUFFER_MAX <= 32KB`.
+3. **Gate 3 — Post-Flash Live Physical Hardware & Sensor Verification (`tests/verify_hardware_post_flash.py`):**
+   * After EVERY flash (`python upload.py`), automatically verify live hardware on `COM3` (no crash/watchdog/I2C Error 263):
+     * **VL53L0X (`0x29`):** `hardware_online == true` & valid distance `1..125cm`.
+     * **BME280 (`0x76/0x77`):** `hardware_online == true` & plausible temp/humidity/pressure.
+     * **PIR (`GPIO 7`):** valid `motion`, `presence`, `session_sec` telemetry.
+     * **INA219 (`0x40..0x4F`):** valid voltage/current/percent (or clean USB-C fallback).
+     * **OLED SSD1306 (`0x3C`):** `ONLINE` + 3 live `[CAPTURE_OLED]` frames with `5%..45%` lit pixels and active Page 7 progress bar.
+   * *Note:* Speaker and Microphone acoustic testing are performed manually by the user; automated verification only inspects their driver online flags.

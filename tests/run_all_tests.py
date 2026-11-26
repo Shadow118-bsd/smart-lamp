@@ -66,6 +66,8 @@ def main():
         ("test_captive_portal",  "8. Captive Portal & Mã QR: Cấu Hình Wi-Fi & DNS Redirection"),
         ("test_offline_reflex",  "9. Phản Xạ C++ Nội Tại: Cảnh Báo Tư Thế & Thích Ứng Mất Mạng"),
         ("test_lan_discovery",   "10. Đóng Gói Local Server & Nhận Diện Tự Động Trong Mạng LAN"),
+        ("test_system_integration_guards", "11. Chống Xung Đột Chân GPIO, Bus I2C, Ngoại Vi & Nhiễu Chéo"),
+        ("test_esp32_memory_budget",       "12. Ngân Sách Bộ Nhớ ESP32-S3 SuperMini (4MB Flash / 320KB RAM)"),
     ]
 
     summaries = []
