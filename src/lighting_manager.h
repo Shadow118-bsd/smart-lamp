@@ -89,7 +89,11 @@ public:
           m_btn_is_down(false),
           m_btn_long_fired(false),
           m_btn_vlong_fired(false),
-          m_btn_last_change(0)
+          m_btn_last_change(0),
+          m_qr_active(false),
+          m_qr_started_ms(0),
+          m_pending_single_click(false),
+          m_pending_click_ms(0)
     {
         s_instance = this;
     }
@@ -176,6 +180,21 @@ public:
                 m_btn_vlong_fired = true;
                 onButtonVeryLongPress();
             }
+        }
+
+        // 4. Commit delayed Single-Click if no second click arrived within 380ms
+        if (m_pending_single_click && !m_btn_is_down && (now - m_pending_click_ms >= DOUBLE_CLICK_WINDOW_MS)) {
+            m_pending_single_click = false;
+            if (!m_menu_active && !m_qr_active) {
+                togglePower();
+            }
+        }
+
+        // 5. Auto-exit Wi-Fi QR Screen after 60s to prevent OLED burn-in
+        if (m_qr_active && (now - m_qr_started_ms >= QR_AUTO_EXIT_MS)) {
+            m_qr_active = false;
+            m_oled_need_refresh = true;
+            Serial.println(F("[ROTARY] Wi-Fi QR Screen auto-closed (60s timeout) -> Returning to Home."));
         }
     }
 
@@ -322,6 +341,17 @@ public:
     int getCct() const { return m_cct; }
     int getMode() const { return m_mode; }
     bool isMenuActive() const { return m_menu_active; }
+    bool isQrScreenActive() const { return m_qr_active; }
+    void setQrScreenActive(bool active) {
+        m_qr_active = active;
+        m_pending_single_click = false;
+        if (active) {
+            m_menu_active = false;
+            m_is_quick_adjust = false;
+            m_qr_started_ms = millis();
+        }
+        m_oled_need_refresh = true;
+    }
     int getMenuCursor() const { return m_menu_cursor; }
     bool isQuickAdjust() const { return m_is_quick_adjust; }
     ToastType getToastType() const { return m_toast_type; }
@@ -368,6 +398,14 @@ private:
     bool m_btn_long_fired;
     unsigned long m_btn_last_change;
 
+    // On-Demand Wi-Fi QR Screen & Double-Click State
+    bool m_qr_active;
+    unsigned long m_qr_started_ms;
+    bool m_pending_single_click;
+    unsigned long m_pending_click_ms;
+    static const unsigned long DOUBLE_CLICK_WINDOW_MS = 380;
+    static const unsigned long QR_AUTO_EXIT_MS = 60000;
+
     // -------------------------------------------------------------
     // Ben Buxton Full-Step FSM Table
     // -------------------------------------------------------------
@@ -386,15 +424,37 @@ private:
         }
     }
 
-    // Thao tác Single Click: Bật/Tắt nguồn khi ở Home; Đổi Cursor khi ở Menu
+    // Thao tác Click: Ở màn QR = Thoát về Home; Ở Home = Single-Click Bật/Tắt, Double-Click mở QR; Ở Menu = Đổi Cursor
     void onButtonClick() {
+        if (m_qr_active) {
+            // Đang ở màn QR: Nhấn 1 lần -> Quay ngay về màn hình chính
+            m_qr_active = false;
+            m_pending_single_click = false;
+            m_oled_need_refresh = true;
+            if (m_tone_cb) m_tone_cb(900.0f, 30, 0.08f);
+            Serial.println(F("[ROTARY] Single-Click on QR Screen -> Returning to Home."));
+            return;
+        }
+
         if (!m_menu_active) {
-            // Ở màn hình Home: Click = Toggle Bật/Tắt đèn
-            togglePower();
+            // Ở màn hình Home: Kiểm tra Double-Click (2 lần liên tiếp trong 380ms) -> Mở màn QR
+            if (m_pending_single_click) {
+                m_pending_single_click = false;
+                m_qr_active = true;
+                m_qr_started_ms = millis();
+                m_is_quick_adjust = false;
+                m_oled_need_refresh = true;
+                if (m_tone_cb) m_tone_cb(1318.5f, 40, 0.08f);
+                Serial.println(F("[ROTARY] Double-Click -> Opened Wi-Fi QR Screen!"));
+            } else {
+                // Chờ 380ms xem có cú bấm thứ 2 không; nếu không -> togglePower() trong update()
+                m_pending_single_click = true;
+                m_pending_click_ms = millis();
+            }
         } else {
             // Ở trong Menu: Click = Chuyển mục cài đặt (Cursor 0 -> 1 -> 2 -> 0)
             m_menu_cursor = (m_menu_cursor + 1) % 3;
-            if (m_tone_cb) m_tone_cb(1200.0f, 30, 0.15f);
+            if (m_tone_cb) m_tone_cb(1200.0f, 30, 0.08f);
             Serial.printf("[ROTARY] Cursor -> %d (%s)\n",
                           m_menu_cursor,
                           (m_menu_cursor == 0) ? "Do sang" : (m_menu_cursor == 1) ? "Nhiet mau" : "Che do");
@@ -455,6 +515,7 @@ private:
 
     // Thao tác Xoay núm vặn
     void onRotaryTurn(int dir) {
+        if (m_qr_active) return; // Đang mở màn hình QR: bỏ qua xoay để tránh chỉnh đèn nhầm
         if (!m_menu_active) {
             // Ở màn hình Home: Quick Adjust độ sáng trực tiếp
             if (m_brightness == 0 && dir > 0) {

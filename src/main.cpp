@@ -64,7 +64,7 @@ WiFiUDP udp;
 WiFiUDP udp_audio;
 WiFiUDP udp_speaker;
 volatile bool g_udp_ready = false;
-IPAddress g_server_ip(192, 168, 1, 16); // Default Laptop IP; auto-updates dynamically on any incoming packet
+IPAddress g_server_ip(0, 0, 0, 0); // Dynamically bound only when a real PC Server handshakes via LAN Discovery (prevents 1.3s ARP stall!)
 
 // 🔒 LOCKED SENSORS SUBSYSTEM INSTANCE (BME280 + VL53L0X + PIR)
 SensorsManager sensors;
@@ -135,6 +135,14 @@ void handle_serial_char(char c) {
             } else if (cmd == "[RESET_OLED]" || cmd == "RESET_OLED" || cmd == "REINIT_OLED") {
                 init_oled_display();
                 Serial.println(F("[OLED] Re-initialized SSD1306 via command."));
+            } else if (cmd == "SHOW_QR" || cmd == "[SHOW_QR]") {
+                lighting.setQrScreenActive(true);
+                ensure_clean_softap_dhcp();
+                start_captive_portal_dns();
+                Serial.println(F("[OLED] Wi-Fi QR Screen OPENED via Serial."));
+            } else if (cmd == "HIDE_QR" || cmd == "[HIDE_QR]") {
+                lighting.setQrScreenActive(false);
+                Serial.println(F("[OLED] Wi-Fi QR Screen CLOSED via Serial."));
             } else if (cmd == "[CAPTURE_OLED]" || cmd == "DUMP_OLED" || cmd == "CAPTURE_OLED") {
                 uint8_t* buf = display.getBuffer();
                 if (buf) {
@@ -223,7 +231,8 @@ void setup() {
     WiFi.mode(WIFI_AP_STA);
     WiFi.setTxPower(WIFI_POWER_8_5dBm); // Cap RF TX power on ESP32-S3 SuperMini to prevent 3.3V rail droop & I2C/OLED EMI glitches
     WiFi.setAutoReconnect(false);       // Prevent 4-second 1.13s active-scan power spikes when saved router is out of range
-    WiFi.softAP("SmartLamp-AI", "12345678"); // Standalone Access Point at 192.168.4.1
+    WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
+    WiFi.softAP("SmartLamp-AI", "12345678", 1, 0, 4); // Standalone Access Point at 192.168.4.1 (Ch 1, DHCP clean)
     WiFi.setSleep(false); // Disable modem sleep to prevent latency
 
     String active_ssid = WIFI_SSID;
@@ -250,14 +259,34 @@ void loop() {
 
     // 🌐 Handle Standalone Embedded Web Server & Captive Portal DNS
     process_captive_portal_dns();
-    update_wifi_reconnect_state();
+    if (update_wifi_reconnect_state() && lighting.isQrScreenActive()) {
+        lighting.setQrScreenActive(false); // Auto-close QR screen after new Wi-Fi succeeds
+    }
     handle_embedded_web_server_client();
 
     // 🔒 Fast/Slow Sensor Polling & Hysteresis Filtering (Handled by locked module)
     sensors.update();
 
     // 💡 Update Rotary Knob, Debounce & Dual-Channel PWM (Module 3)
+    static bool s_prev_qr_active = false;
     lighting.update();
+    if (lighting.isQrScreenActive() && !s_prev_qr_active) {
+        // Only isolate SoftAP/DNS when Home Wi-Fi is NOT connected (otherwise keep Home Wi-Fi alive for http://smartlamp.local QR!)
+        if (WiFi.status() != WL_CONNECTED) {
+            ensure_clean_softap_dhcp();
+            start_captive_portal_dns();
+        }
+    } else if (!lighting.isQrScreenActive() && s_prev_qr_active) {
+        // User exited QR screen without saving new Wi-Fi -> Resume stored STA Wi-Fi if disconnected
+        if (!is_wifi_reconnecting() && WiFi.status() != WL_CONNECTED) {
+            String saved_ssid = WIFI_SSID;
+            String saved_pass = WIFI_PASS;
+            load_stored_wifi(saved_ssid, saved_pass);
+            WiFi.begin(saved_ssid.c_str(), saved_pass.c_str());
+            Serial.printf("[CAPTIVE_PORTAL] Exited QR -> Resuming STA Wi-Fi '%s'...\n", saved_ssid.c_str());
+        }
+    }
+    s_prev_qr_active = lighting.isQrScreenActive();
 
     // ⚡ Update Power Management, INA219 Sampling & UVLO Protection (Module 3)
     power.update();
@@ -280,7 +309,11 @@ void loop() {
             udp_speaker.stop();
             udp_speaker.begin(UDP_SPEAKER_PORT);
             g_udp_ready = true;
-            Serial.printf("[WIFI] Connected! IP: %s, Subnet Broadcast: %s | All UDP Sockets Bound!\n",
+            MDNS.end();
+            if (MDNS.begin("smartlamp")) {
+                MDNS.addService("http", "tcp", 80);
+            }
+            Serial.printf("[WIFI] Connected! IP: %s, Subnet Broadcast: %s | http://smartlamp.local & UDP Ready!\n",
                           WiFi.localIP().toString().c_str(), WiFi.broadcastIP().toString().c_str());
         }
     } else {
@@ -360,29 +393,31 @@ void loop() {
     }
 
     // Rock-Solid OLED Display Refresh:
-    // 100ms when actively rotating knob / in menu (~10 FPS), 200ms in idle (5 FPS, Khôi's original smooth cadence)
-    uint32_t oled_interval = (lighting.isMenuActive() || lighting.needDisplayRefresh()) ? 100 : 200;
+    // 100ms when actively rotating knob / in menu (~10 FPS), 300ms in idle (frees I2C 100kHz bus headroom for VL53L0X)
+    uint32_t oled_interval = (lighting.isMenuActive() || lighting.needDisplayRefresh()) ? 100 : 300;
     if (now - g_last_oled_ms >= oled_interval) {
         g_last_oled_ms = now;
         lighting.clearDisplayRefresh();
         update_oled_display();
     }
 
-    // 🔒 Broadcast Telemetry (every 100ms: 10 FPS real-time web sync)
+    // Only transmit UDP telemetry when an active PC Server has paired & sent heartbeat (eliminates 1.3s ARP stall!)
+    bool pc_server_active = (g_udp_ready && WiFi.status() == WL_CONNECTED &&
+                             g_server_ip != IPAddress(0, 0, 0, 0) && !offline_reflex.isOffline());
+
+    // 🔒 Broadcast Telemetry (every 100ms on Serial, plus UDP only when PC Server is online)
     static unsigned long s_last_telemetry_call_ms = 0;
     if (now - s_last_telemetry_call_ms >= 100) {
         s_last_telemetry_call_ms = now;
-        WiFiUDP* udp_target = (g_udp_ready && WiFi.status() == WL_CONNECTED) ? &udp : nullptr;
-        IPAddress target = (g_server_ip != IPAddress(0, 0, 0, 0)) ? g_server_ip : WiFi.broadcastIP();
-        sensors.broadcastTelemetry(udp_target, target, UDP_TELEMETRY_PORT, g_speaker_online, g_oled_online, g_mic_online, g_mic_active_listening, g_mic_last_peak);
+        WiFiUDP* udp_target = pc_server_active ? &udp : nullptr;
+        sensors.broadcastTelemetry(udp_target, g_server_ip, UDP_TELEMETRY_PORT, g_speaker_online, g_oled_online, g_mic_online, g_mic_active_listening, g_mic_last_peak);
     }
 
-    // ⚡ Broadcast Battery Telemetry (Every 500ms via UDP and Serial)
+    // ⚡ Broadcast Battery Telemetry (Every 500ms on Serial, plus UDP only when PC Server is online)
     static unsigned long s_last_bat_telemetry_ms = 0;
     if (now - s_last_bat_telemetry_ms >= 500) {
         s_last_bat_telemetry_ms = now;
-        WiFiUDP* udp_target = (g_udp_ready && WiFi.status() == WL_CONNECTED) ? &udp : nullptr;
-        IPAddress target = (g_server_ip != IPAddress(0, 0, 0, 0)) ? g_server_ip : WiFi.broadcastIP();
-        power.broadcastTelemetry(udp_target, target, UDP_TELEMETRY_PORT);
+        WiFiUDP* udp_target = pc_server_active ? &udp : nullptr;
+        power.broadcastTelemetry(udp_target, g_server_ip, UDP_TELEMETRY_PORT);
     }
 }

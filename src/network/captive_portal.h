@@ -4,6 +4,7 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
+#include <ESPmDNS.h>
 #include <Preferences.h>
 
 /*
@@ -17,12 +18,23 @@
  * ======================================================================================
  */
 
+enum WifiProvisionState {
+    WIFI_PROV_IDLE = 0,
+    WIFI_PROV_CONNECTING,
+    WIFI_PROV_SUCCESS,
+    WIFI_PROV_FAILED
+};
+
 static DNSServer s_dns_server;
 static bool s_dns_active = false;
 static bool s_wifi_reconnecting = false;
 static unsigned long s_wifi_reconnect_start_ms = 0;
+static unsigned long s_success_hold_until_ms = 0;
 static String s_target_ssid = "";
 static String s_target_pass = "";
+static WifiProvisionState s_prov_state = WIFI_PROV_IDLE;
+static String s_prov_msg = "";
+static String s_prov_ip = "";
 
 // Lightweight, Responsive Glassmorphic Wi-Fi Setup HTML (< 3KB)
 static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
@@ -52,6 +64,9 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
         .msg { padding: 12px; border-radius: 10px; font-size: 13px; font-weight: 600; text-align: center; margin-bottom: 14px; display: none; }
         .msg-ok { background: rgba(52,211,153,0.15); color: var(--success); border: 1px solid rgba(52,211,153,0.3); }
         .msg-err { background: rgba(248,113,113,0.15); color: var(--danger); border: 1px solid rgba(248,113,113,0.3); }
+        .lan-box { display: none; margin-top: 14px; padding: 14px; border-radius: 14px; background: rgba(52,211,153,0.08); border: 1px solid rgba(52,211,153,0.3); text-align: center; }
+        .lan-url { font-family: monospace; font-size: 14px; font-weight: 700; color: var(--primary); background: rgba(15,23,42,0.85); padding: 8px 10px; border-radius: 8px; margin: 6px 0; word-break: break-all; }
+        .btn-go { background: linear-gradient(135deg, #059669, #34d399); color: #022c22; margin-top: 10px; }
     </style>
 </head>
 <body>
@@ -60,6 +75,14 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
         <h1>CÀI ĐẶT WI-FI CHO ĐÈN</h1>
         <div class="sub">Kết nối đèn vào mạng Wi-Fi gia đình</div>
         <div id="status-msg" class="msg"></div>
+        <div id="lan-box" class="lan-box">
+            <div style="font-size:12px; color:#94a3b8; margin-bottom:4px;">Địa chỉ điều khiển khi chuyển về Wi-Fi nhà:</div>
+            <div class="lan-url" id="lan-mdns">http://smartlamp.local</div>
+            <div class="lan-url" id="lan-ip">http://192.168.1.x</div>
+            <button type="button" class="btn btn-scan" onclick="copyLanIp()">📋 Sao chép địa chỉ IP đèn</button>
+            <button type="button" class="btn btn-go" onclick="goDashboard()">🎛️ MỞ ĐIỀU KHIỂN ĐÈN NGAY</button>
+            <div id="redir-note" style="font-size:11px; color:#94a3b8; margin-top:8px;">Tự chuyển sang giao diện điều khiển sau 3s...</div>
+        </div>
 
         <form id="wifi-form" onsubmit="saveWifi(event)">
             <div class="group">
@@ -81,6 +104,7 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
             </div>
 
             <button type="submit" id="submit-btn" class="btn btn-primary">LƯU &amp; KẾT NỐI ĐÈN</button>
+            <a href="/" style="display:block; text-align:center; text-decoration:none; margin-top:10px; padding:10px; border-radius:12px; background:rgba(255,255,255,0.06); border:1px solid var(--border); color:#e2e8f0; font-size:13px; font-weight:600;">🎛️ Bỏ qua → Điều khiển đèn ngay</a>
         </form>
 
         <div class="tip">
@@ -101,7 +125,12 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
             sel.innerHTML = '<option value="">-- Đang quét mạng quanh đây... --</option>';
             try {
                 const res = await fetch('/api/wifi/scan');
-                const list = await res.json();
+                const data = await res.json();
+                if (data && data.scanning) {
+                    setTimeout(scanWifi, 700);
+                    return;
+                }
+                const list = Array.isArray(data) ? data : (data.networks || []);
                 if (!list || list.length === 0) {
                     sel.innerHTML = '<option value="">Không tìm thấy mạng 2.4GHz nào</option>';
                     return;
@@ -127,6 +156,82 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
             grp.style.display = (val === '__OTHER__') ? 'block' : 'none';
         }
 
+        function resetBtn() {
+            const btn = document.getElementById('submit-btn');
+            btn.disabled = false;
+            btn.innerText = "LƯU & KẾT NỐI ĐÈN";
+        }
+
+        let g_verified_ip = "";
+        let g_redir_timer = null;
+
+        function goDashboard() {
+            if (g_redir_timer) clearInterval(g_redir_timer);
+            window.location.href = "/";
+        }
+
+        function copyLanIp() {
+            const url = g_verified_ip ? `http://${g_verified_ip}` : "http://smartlamp.local";
+            if (navigator.clipboard) {
+                navigator.clipboard.writeText(url).then(() => showMsg("📋 Đã sao chép: " + url, false));
+            } else {
+                prompt("Sao chép địa chỉ này để mở khi chuyển về Wi-Fi nhà:", url);
+            }
+        }
+
+        function startDashboardRedirect(ip) {
+            g_verified_ip = ip || "";
+            const box = document.getElementById('lan-box');
+            document.getElementById('lan-ip').innerText = ip ? `http://${ip}` : "http://smartlamp.local";
+            box.style.display = 'block';
+            document.getElementById('wifi-form').style.display = 'none';
+            let sec = 3;
+            const note = document.getElementById('redir-note');
+            g_redir_timer = setInterval(() => {
+                sec--;
+                if (sec <= 0) {
+                    clearInterval(g_redir_timer);
+                    window.location.href = "/";
+                } else {
+                    note.innerText = `Tự chuyển sang giao diện điều khiển sau ${sec}s...`;
+                }
+            }, 1000);
+        }
+
+        async function pollWifiStatus(ssid, attempt, netErrs) {
+            if (attempt > 22) {
+                showMsg("❌ Hết thời gian kiểm tra kết nối! Vui lòng kiểm tra lại mật khẩu và thử lại.", true);
+                resetBtn();
+                return;
+            }
+            try {
+                const res = await fetch('/api/wifi/status');
+                const d = await res.json();
+                if (d.state === "SUCCESS") {
+                    showMsg(`✅ Đã kết nối "${d.ssid || ssid}" thành công! Đang chuyển sang bảng điều khiển đèn...`, false);
+                    document.getElementById('submit-btn').innerText = "✅ ĐÃ KẾT NỐI THÀNH CÔNG";
+                    startDashboardRedirect(d.ip);
+                    return;
+                }
+                if (d.state === "FAILED") {
+                    showMsg("❌ " + (d.message || "Sai mật khẩu hoặc không thể kết nối Wi-Fi!"), true);
+                    resetBtn();
+                    return;
+                }
+                const sec = d.elapsed_s !== undefined ? d.elapsed_s : attempt;
+                showMsg(`⏳ Đang xác thực & kết nối "${ssid}"... (${sec}s / 15s)`, false);
+                setTimeout(() => pollWifiStatus(ssid, attempt + 1, 0), 1000);
+            } catch (err) {
+                if (netErrs < 6) {
+                    showMsg(`⏳ Đèn đang thử kết nối "${ssid}"... (${attempt}s)`, false);
+                    setTimeout(() => pollWifiStatus(ssid, attempt + 1, netErrs + 1), 1000);
+                } else {
+                    showMsg("⚠️ Mất kết nối tạm thời khi đèn đổi kênh Wi-Fi. Hãy nhìn góc trên OLED: hiện 'WF' là thành công, hiện '--' là sai mật khẩu (kết nối lại SmartLamp-AI để nhập lại).", true);
+                    resetBtn();
+                }
+            }
+        }
+
         async function saveWifi(e) {
             e.preventDefault();
             const sel = document.getElementById('ssid-select');
@@ -140,24 +245,28 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
                 showMsg("Vui lòng chọn hoặc nhập tên mạng Wi-Fi!", true);
                 return;
             }
+            if (pass.length > 0 && pass.length < 8) {
+                showMsg("❌ Mật khẩu Wi-Fi WPA phải có ít nhất 8 ký tự!", true);
+                return;
+            }
 
             const btn = document.getElementById('submit-btn');
             btn.disabled = true;
-            btn.innerText = "Đang lưu và kết nối...";
-            showMsg("Đã gửi cấu hình! Đèn đang kết nối vào mạng...", false);
+            btn.innerText = "Đang kiểm tra kết nối...";
+            showMsg(`⏳ Đang gửi thông tin & kiểm tra mật khẩu cho "${ssid}"...`, false);
 
             try {
                 const res = await fetch(`/api/wifi/save?ssid=${encodeURIComponent(ssid)}&pass=${encodeURIComponent(pass)}`);
                 const d = await res.json();
-                if (d.status === "OK") {
-                    showMsg("✅ Cấu hình thành công! Đèn đang kết nối mạng nhà bạn. Bạn có thể đóng trang này.", false);
+                if (d.status === "CONNECTING" || d.status === "OK") {
+                    setTimeout(() => pollWifiStatus(ssid, 1, 0), 1000);
                 } else {
-                    showMsg("Có lỗi xảy ra: " + (d.message || "Thử lại"), true);
-                    btn.disabled = false;
-                    btn.innerText = "LƯU & KẾT NỐI ĐÈN";
+                    showMsg("❌ " + (d.message || "Không thể bắt đầu kết nối"), true);
+                    resetBtn();
                 }
             } catch(err) {
-                showMsg("✅ Đèn đang khởi động lại vào mạng mới!", false);
+                showMsg("❌ Không thể gửi yêu cầu tới đèn. Kiểm tra kết nối tới SmartLamp-AI và thử lại!", true);
+                resetBtn();
             }
         }
 
@@ -198,14 +307,37 @@ inline void clear_stored_wifi() {
 }
 
 // -------------------------------------------------------------
-// DNS Server & Captive Portal Routing
+// DNS Server & Clean SoftAP DHCP Provisioning
 // -------------------------------------------------------------
+inline void ensure_clean_softap_dhcp() {
+    // Pause active STA link & UDP chatter so ESP32-S3 radio locks cleanly onto AP Channel 1
+    // and DHCP server immediately leases 192.168.4.x to phones scanning the Wi-Fi QR code.
+    IPAddress apIp(192, 168, 4, 1);
+    IPAddress apMask(255, 255, 255, 0);
+    WiFi.disconnect(false);
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.setTxPower(WIFI_POWER_8_5dBm);
+    WiFi.softAPConfig(apIp, apIp, apMask);
+    WiFi.softAP("SmartLamp-AI", "12345678", 1, 0, 4);
+    WiFi.setSleep(false);
+    Serial.printf("[CAPTIVE_PORTAL] Clean SoftAP DHCP READY: SSID='SmartLamp-AI', IP=%s (Ch 1)\n",
+                  WiFi.softAPIP().toString().c_str());
+}
+
 inline void start_captive_portal_dns(IPAddress apIp = IPAddress(192, 168, 4, 1)) {
     s_dns_server.stop();
     s_dns_server.setErrorReplyCode(DNSReplyCode::NoError);
     s_dns_active = s_dns_server.start(53, "*", apIp);
     if (s_dns_active) {
         Serial.println(F("[CAPTIVE_PORTAL] DNS Server started on port 53 (Wildcard * -> 192.168.4.1)"));
+    }
+}
+
+inline void stop_captive_portal_dns() {
+    if (s_dns_active) {
+        s_dns_server.stop();
+        s_dns_active = false;
+        Serial.println(F("[CAPTIVE_PORTAL] DNS Server stopped (STA Wi-Fi connected)."));
     }
 }
 
@@ -228,17 +360,41 @@ inline void handle_captive_portal_redirect(WebServer* server) {
 }
 
 inline void handle_api_wifi_scan(WebServer* server) {
-    int n = WiFi.scanNetworks(false, true); // Fast async-safe scan
+    // Non-blocking async scan prevents 1.5-3s loop()/OLED freeze and sudden RF rail droop
+    int n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_FAILED) {
+        WiFi.scanNetworks(true, true); // Start async scan (include hidden=true)
+        server->sendHeader("Access-Control-Allow-Origin", "*");
+        server->send(200, "application/json", "{\"scanning\":true,\"networks\":[]}");
+        return;
+    }
+    if (n == WIFI_SCAN_RUNNING) {
+        server->sendHeader("Access-Control-Allow-Origin", "*");
+        server->send(200, "application/json", "{\"scanning\":true,\"networks\":[]}");
+        return;
+    }
+
     String json = "[";
     for (int i = 0; i < n; i++) {
         if (i > 0) json += ",";
-        json += "{\"ssid\":\"" + WiFi.SSID(i) + "\",";
+        String raw_ssid = WiFi.SSID(i);
+        raw_ssid.replace("\\", "\\\\");
+        raw_ssid.replace("\"", "\\\"");
+        json += "{\"ssid\":\"" + raw_ssid + "\",";
         json += "\"rssi\":" + String(WiFi.RSSI(i)) + ",";
         json += "\"secure\":" + String((WiFi.encryptionType(i) != WIFI_AUTH_OPEN) ? "true" : "false") + "}";
     }
     json += "]";
+    WiFi.scanDelete(); // Immediately free scan results from DRAM
     server->sendHeader("Access-Control-Allow-Origin", "*");
     server->send(200, "application/json", json);
+}
+
+inline String escape_json_str(const String& s) {
+    String out = s;
+    out.replace("\\", "\\\\");
+    out.replace("\"", "\\\"");
+    return out;
 }
 
 inline void handle_api_wifi_save(WebServer* server) {
@@ -249,21 +405,48 @@ inline void handle_api_wifi_save(WebServer* server) {
     if (server->hasArg("pass")) pass = server->arg("pass");
 
     ssid.trim();
-    pass.trim();
-
+    // Do not trim pass spaces if intentional, only reject invalid WPA length (1..7 chars)
     if (ssid.length() == 0) {
-        server->send(400, "application/json", "{\"status\":\"ERROR\",\"message\":\"SSID cannot be empty\"}");
+        server->sendHeader("Access-Control-Allow-Origin", "*");
+        server->send(400, "application/json", "{\"status\":\"ERROR\",\"message\":\"Tên Wi-Fi (SSID) không được để trống!\"}");
+        return;
+    }
+    if (pass.length() > 0 && pass.length() < 8) {
+        server->sendHeader("Access-Control-Allow-Origin", "*");
+        server->send(400, "application/json", "{\"status\":\"ERROR\",\"message\":\"Mật khẩu Wi-Fi WPA phải có ít nhất 8 ký tự!\"}");
         return;
     }
 
-    store_wifi_credentials(ssid, pass);
+    // IMPORTANT: Do NOT commit to NVS until ESP32 actually connects and receives a valid DHCP IP!
     s_target_ssid = ssid;
     s_target_pass = pass;
     s_wifi_reconnecting = true;
     s_wifi_reconnect_start_ms = millis();
+    s_success_hold_until_ms = 0;
+    s_prov_state = WIFI_PROV_CONNECTING;
+    s_prov_msg = "Đang thử kết nối vào Wi-Fi...";
+    s_prov_ip = "";
 
     server->sendHeader("Access-Control-Allow-Origin", "*");
-    server->send(200, "application/json", "{\"status\":\"OK\",\"message\":\"Credentials saved. Connecting...\"}");
+    server->send(200, "application/json", "{\"status\":\"CONNECTING\",\"message\":\"Đang xác thực mật khẩu và kết nối Wi-Fi...\"}");
+}
+
+inline void handle_api_wifi_status(WebServer* server) {
+    const char* state_str = "IDLE";
+    if (s_prov_state == WIFI_PROV_CONNECTING) state_str = "CONNECTING";
+    else if (s_prov_state == WIFI_PROV_SUCCESS) state_str = "SUCCESS";
+    else if (s_prov_state == WIFI_PROV_FAILED) state_str = "FAILED";
+
+    unsigned long elapsed_s = s_wifi_reconnecting ? ((millis() - s_wifi_reconnect_start_ms) / 1000UL) : 0;
+    String json = "{\"state\":\"" + String(state_str) +
+                  "\",\"ssid\":\"" + escape_json_str(s_target_ssid) +
+                  "\",\"ip\":\"" + escape_json_str(s_prov_ip) +
+                  "\",\"elapsed_s\":" + String(elapsed_s) +
+                  ",\"message\":\"" + escape_json_str(s_prov_msg) + "\"}";
+
+    server->sendHeader("Access-Control-Allow-Origin", "*");
+    server->sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    server->send(200, "application/json", json);
 }
 
 // Register all captive portal routes onto the active WebServer instance
@@ -274,6 +457,7 @@ inline void register_captive_portal_routes(WebServer* server) {
     server->on("/api/wifi/scan", HTTP_GET, [server]() { handle_api_wifi_scan(server); });
     server->on("/api/wifi/save", HTTP_GET, [server]() { handle_api_wifi_save(server); });
     server->on("/api/wifi/save", HTTP_POST, [server]() { handle_api_wifi_save(server); });
+    server->on("/api/wifi/status", HTTP_GET, [server]() { handle_api_wifi_status(server); });
 
     // 2. Standard OS Captive Portal detection probes (Redirect to /wifi)
     server->on("/generate_204", [server]() { handle_captive_portal_redirect(server); });       // Android
@@ -295,33 +479,86 @@ inline void register_captive_portal_routes(WebServer* server) {
     Serial.println(F("[CAPTIVE_PORTAL] Routes registered (Android/Apple/Windows Hotspot Detection Active)"));
 }
 
-// Wi-Fi Connection State Machine Check (Call in loop)
-inline void update_wifi_reconnect_state() {
-    if (!s_wifi_reconnecting) return;
+inline bool is_wifi_reconnecting() {
+    return s_wifi_reconnecting || (s_success_hold_until_ms > 0);
+}
+
+// Wi-Fi Connection State Machine Check (Call in loop, 100% non-blocking)
+// Returns true after a verified STA connection succeeds and phone had 4s to read the SUCCESS response
+inline bool update_wifi_reconnect_state() {
+    // Allow phone 4s to poll /api/wifi/status = SUCCESS before closing DNS & QR screen
+    if (s_success_hold_until_ms > 0) {
+        if (millis() >= s_success_hold_until_ms) {
+            s_success_hold_until_ms = 0;
+            stop_captive_portal_dns();
+            return true;
+        }
+        return false;
+    }
+
+    if (!s_wifi_reconnecting) return false;
 
     unsigned long elapsed = millis() - s_wifi_reconnect_start_ms;
 
-    // Trigger WiFi.begin once at 200ms
+    // Step 1: Disconnect old STA cleanly at 200ms without blocking loop()
+    static bool s_disconnect_called = false;
     static bool s_begin_called = false;
-    if (elapsed > 200 && !s_begin_called) {
-        s_begin_called = true;
-        Serial.printf("[CAPTIVE_PORTAL] Attempting connection to '%s'...\n", s_target_ssid.c_str());
+    if (elapsed > 200 && !s_disconnect_called) {
+        s_disconnect_called = true;
+        Serial.printf("[CAPTIVE_PORTAL] Preparing reconnect to '%s'...\n", s_target_ssid.c_str());
         WiFi.disconnect();
-        delay(50);
+    }
+
+    // Step 2: Trigger WiFi.begin once at 260ms
+    if (elapsed > 260 && !s_begin_called) {
+        s_begin_called = true;
+        Serial.printf("[CAPTIVE_PORTAL] Verifying credentials for '%s'...\n", s_target_ssid.c_str());
         WiFi.begin(s_target_ssid.c_str(), s_target_pass.c_str());
     }
 
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.printf("[CAPTIVE_PORTAL] SUCCESS! Connected to '%s'! IP: %s\n",
-                      s_target_ssid.c_str(), WiFi.localIP().toString().c_str());
+    wl_status_t st = WiFi.status();
+    if (s_begin_called && st == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
+        // VERIFIED! Only NOW commit credentials to NVS Flash & restart mDNS on new LAN
+        store_wifi_credentials(s_target_ssid, s_target_pass);
+        s_prov_ip = WiFi.localIP().toString();
+        s_prov_state = WIFI_PROV_SUCCESS;
+        s_prov_msg = "Kết nối Wi-Fi thành công!";
+        MDNS.end();
+        if (MDNS.begin("smartlamp")) {
+            MDNS.addService("http", "tcp", 80);
+            Serial.println(F("[mDNS] Re-registered http://smartlamp.local on new Wi-Fi LAN!"));
+        }
+        Serial.printf("[CAPTIVE_PORTAL] VERIFIED SUCCESS! Connected to '%s'! IP: %s\n",
+                      s_target_ssid.c_str(), s_prov_ip.c_str());
         s_wifi_reconnecting = false;
+        s_disconnect_called = false;
         s_begin_called = false;
-    } else if (elapsed > 15000) {
-        // Fallback after 15 seconds timeout: Return to SoftAP mode for retry
-        Serial.printf("[CAPTIVE_PORTAL] TIMEOUT (15s) connecting to '%s'. Reverting to SoftAP standalone!\n",
-                      s_target_ssid.c_str());
+        s_success_hold_until_ms = millis() + 6000;
+        return false;
+    }
+
+    // Early explicit auth/SSID failure detection (after >3.5s) or 15s timeout -> DO NOT save to NVS!
+    bool explicit_auth_fail = (s_begin_called && elapsed > 3500 && st == WL_CONNECT_FAILED);
+    bool explicit_no_ssid   = (s_begin_called && elapsed > 5000 && st == WL_NO_SSID_AVAIL);
+    bool timed_out          = (elapsed > 15000);
+
+    if (explicit_auth_fail || explicit_no_ssid || timed_out) {
+        if (explicit_no_ssid) {
+            s_prov_msg = "Không tìm thấy mạng Wi-Fi (chỉ hỗ trợ băng tần 2.4GHz)!";
+        } else if (explicit_auth_fail) {
+            s_prov_msg = "Sai mật khẩu Wi-Fi! Vui lòng nhập lại.";
+        } else {
+            s_prov_msg = "Kết nối thất bại (15s) — Sai mật khẩu hoặc mạng không phản hồi!";
+        }
+        s_prov_state = WIFI_PROV_FAILED;
+        s_prov_ip = "";
+        Serial.printf("[CAPTIVE_PORTAL] VERIFY FAILED (%s) for '%s'. Credentials NOT saved. Reverting to SoftAP standalone!\n",
+                      s_prov_msg.c_str(), s_target_ssid.c_str());
         s_wifi_reconnecting = false;
+        s_disconnect_called = false;
         s_begin_called = false;
+        ensure_clean_softap_dhcp();
         start_captive_portal_dns();
     }
+    return false;
 }

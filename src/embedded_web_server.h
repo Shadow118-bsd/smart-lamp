@@ -5,11 +5,13 @@
 #include <ESPmDNS.h>
 #include "lighting_manager.h"
 #include "sensors_manager.h"
+#include "power_manager.h"
 #include "network/captive_portal.h"
 
 // Forward declarations of external hardware helpers in main.cpp
 extern LightingManager lighting;
 extern SensorsManager sensors;
+extern PowerManager power;
 extern bool g_speaker_online;
 extern bool g_oled_online;
 extern bool g_mic_online;
@@ -252,7 +254,125 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
         <!-- Header -->
         <div class="header">
             <h1><span class="live-dot"></span> SMART LAMP AI</h1>
-            <span class="badge" id="net-badge">STANDALONE IOT</span>
+            <div style="display:flex; align-items:center; gap:6px;">
+                <span class="badge" id="net-badge">LAN IOT</span>
+                <a href="/wifi" style="text-decoration:none; font-size:11px; padding:4px 9px; border-radius:20px; font-weight:700; background:rgba(255,255,255,0.08); color:#e2e8f0; border:1px solid rgba(255,255,255,0.14);">⚙️ Wi-Fi</a>
+            </div>
+        </div>
+
+        <!-- LAN Access Banner (Điều khiển trên Wi-Fi nhà không cần bám SoftAP) -->
+        <div class="card" id="lan-card" style="padding:12px 16px; border-color: rgba(52, 211, 153, 0.3);">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                <div style="font-size:12px;">
+                    <div style="color:var(--text-muted); font-size:11px;">Wi-Fi nhà đang kết nối:</div>
+                    <div style="font-weight:700; color:var(--success);" id="lan-ssid-txt">Đang kiểm tra...</div>
+                </div>
+                <div style="display:flex; gap:6px; align-items:center;">
+                    <span id="lan-url-pill" style="font-family:monospace; font-size:11px; background:rgba(15,23,42,0.8); padding:5px 8px; border-radius:8px; color:var(--primary); border:1px solid var(--card-border);">http://smartlamp.local</span>
+                    <button class="action-btn" style="flex:0 0 auto; padding:5px 9px;" onclick="copyLampUrl()">📋 Copy</button>
+                </div>
+            </div>
+            <div style="font-size:10px; color:var(--text-muted); margin-top:6px;">
+                💡 Chuyển điện thoại sang cùng Wi-Fi nhà và mở <strong>http://smartlamp.local</strong> (hoặc IP ở trên) để điều khiển đèn bất kỳ lúc nào.
+            </div>
+        </div>
+
+        <!-- Light Controls (Đưa lên đầu để điều chỉnh ngay sau khi cài Wi-Fi) -->
+        <div class="card" style="border-color: rgba(56, 189, 248, 0.35);">
+            <div class="card-title">
+                <span>Điều Khiển Chiếu Sáng</span>
+                <span id="mode-badge" style="font-size: 11px; color: var(--primary);">Học Tập</span>
+            </div>
+
+            <div class="power-row">
+                <div>
+                    <div class="power-status" id="pwr-text">BẬT ĐÈN</div>
+                    <div style="font-size: 12px; color: var(--text-muted);">Trạng thái nguồn • Đồng bộ 2 chiều</div>
+                </div>
+                <button class="toggle-btn active" id="pwr-btn" onclick="togglePower()">BẬT</button>
+            </div>
+
+            <div class="control-group">
+                <div class="control-label">
+                    <span>Độ Sáng (PWM Quang Học)</span>
+                    <span class="val-badge" id="br-val">80%</span>
+                </div>
+                <input type="range" id="slider-br" min="1" max="100" value="80" oninput="onBrightnessChange(this.value)">
+            </div>
+
+            <div class="control-group">
+                <div class="control-label">
+                    <span>Nhiệt Màu CCT (2 Kênh LED)</span>
+                    <span class="val-badge" id="cct-val">5000K</span>
+                </div>
+                <input type="range" id="slider-cct" min="2700" max="6500" step="100" value="5000" oninput="onCctChange(this.value)">
+            </div>
+
+            <div class="control-label" style="margin-top: 14px;">Chế Độ Chiếu Sáng Công Thái Học:</div>
+            <div class="presets-grid">
+                <button class="preset-btn active" onclick="setPreset(0)">🎓 Học Tập</button>
+                <button class="preset-btn" onclick="setPreset(1)">📖 Đọc Sách</button>
+                <button class="preset-btn" onclick="setPreset(2)">💻 Máy Tính</button>
+                <button class="preset-btn" onclick="setPreset(3)">☕ Thư Giãn</button>
+                <button class="preset-btn" onclick="setPreset(4)">🌙 Ban Đêm</button>
+                <button class="preset-btn" onclick="setPreset(5)">🎛️ Thủ Công</button>
+            </div>
+        </div>
+
+        <!-- Sensor Telemetry & Battery -->
+        <div class="card">
+            <div class="card-title">
+                <span>Giám Sát Cảm Biến Thời Gian Thực</span>
+                <span style="font-size: 10px; color: var(--success);">LIVE LAN</span>
+            </div>
+
+            <div class="sensor-grid">
+                <div class="sensor-tile">
+                    <span class="sensor-sub">Cự Ly Laser ToF</span>
+                    <span class="sensor-val" id="dist-val">-- cm</span>
+                    <span class="sensor-sub" id="dist-tag">Đang đo...</span>
+                </div>
+                <div class="sensor-tile">
+                    <span class="sensor-sub">Thời Gian Học</span>
+                    <span class="sensor-val" id="study-val">00:00</span>
+                    <span class="sensor-sub" id="pir-status">Chưa có người</span>
+                </div>
+                <div class="sensor-tile">
+                    <span class="sensor-sub">Nhiệt Độ / Độ Ẩm</span>
+                    <span class="sensor-val" id="env-val">--°C</span>
+                    <span class="sensor-sub" id="hum-val">Độ ẩm: --%</span>
+                </div>
+                <div class="sensor-tile">
+                    <span class="sensor-sub">Cường Độ Sáng</span>
+                    <span class="sensor-val" id="lux-val">-- Lux</span>
+                    <span class="sensor-sub" id="press-val">-- hPa</span>
+                </div>
+                <div class="sensor-tile" style="grid-column: span 2;">
+                    <span class="sensor-sub">Nguồn &amp; Pin (INA219)</span>
+                    <div style="display:flex; justify-content:space-between; align-items:baseline;">
+                        <span class="sensor-val" id="bat-val">--%</span>
+                        <span class="sensor-sub" id="bat-sub">-- V • -- mA</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="study-progress-bar">
+                <div class="study-progress-fill" id="study-progress"></div>
+            </div>
+
+            <div class="posture-banner" id="posture-banner">
+                <span id="posture-txt">Tư thế: Đang phân tích...</span>
+                <span id="posture-alert">[CHUẨN]</span>
+            </div>
+        </div>
+
+        <!-- Hardware Speaker & Audio Test -->
+        <div class="card">
+            <div class="card-title">Kiểm Tra Ngoại Vi Mạch</div>
+            <div class="action-row">
+                <button class="action-btn" onclick="testSpeakerChime()">🔔 Phát Tiếng Bíp</button>
+                <button class="action-btn" onclick="testSpeakerVoice()">🗣️ Lời Chào AI</button>
+            </div>
         </div>
 
         <!-- Voice Assistant & Continuous Mic -->
@@ -369,112 +489,33 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
                 </div>
             </div>
         </div>
-
-        <!-- Light Controls -->
-        <div class="card">
-            <div class="card-title">
-                <span>Điều Khiển Chiếu Sáng</span>
-                <span id="mode-badge" style="font-size: 11px; color: var(--primary);">Học Tập</span>
-            </div>
-
-            <div class="power-row">
-                <div>
-                    <div class="power-status" id="pwr-text">BẬT ĐÈN</div>
-                    <div style="font-size: 12px; color: var(--text-muted);">Trạng thái nguồn</div>
-                </div>
-                <button class="toggle-btn active" id="pwr-btn" onclick="togglePower()">BẬT</button>
-            </div>
-
-            <div class="control-group">
-                <div class="control-label">
-                    <span>Độ Sáng (PWM Quang Học)</span>
-                    <span class="val-badge" id="br-val">80%</span>
-                </div>
-                <input type="range" id="slider-br" min="1" max="100" value="80" oninput="onBrightnessChange(this.value)">
-            </div>
-
-            <div class="control-group">
-                <div class="control-label">
-                    <span>Nhiệt Màu CCT (2 Kênh LED)</span>
-                    <span class="val-badge" id="cct-val">5000K</span>
-                </div>
-                <input type="range" id="slider-cct" min="2700" max="6500" step="100" value="5000" oninput="onCctChange(this.value)">
-            </div>
-
-            <div class="control-label" style="margin-top: 14px;">Chế Độ Chiếu Sáng Công Thái Học:</div>
-            <div class="presets-grid">
-                <button class="preset-btn active" onclick="setPreset(0)">🎓 Học Tập</button>
-                <button class="preset-btn" onclick="setPreset(1)">💻 Làm Việc</button>
-                <button class="preset-btn" onclick="setPreset(2)">📖 Đọc Sách</button>
-                <button class="preset-btn" onclick="setPreset(3)">☕ Thư Giãn</button>
-                <button class="preset-btn" onclick="setPreset(4)">🌙 Ban Đêm</button>
-                <button class="preset-btn" onclick="setPreset(5)">🎯 Tập Trung</button>
-            </div>
-        </div>
-
-        <!-- Sensor Telemetry -->
-        <div class="card">
-            <div class="card-title">
-                <span>Giám Sát Cảm Biến Thời Gian Thực</span>
-                <span style="font-size: 10px; color: var(--success);">10 FPS</span>
-            </div>
-
-            <div class="sensor-grid">
-                <div class="sensor-tile">
-                    <span class="sensor-sub">Cự Ly Laser ToF</span>
-                    <span class="sensor-val" id="dist-val">-- cm</span>
-                    <span class="sensor-sub" id="dist-tag">Đang đo...</span>
-                </div>
-                <div class="sensor-tile">
-                    <span class="sensor-sub">Thời Gian Học</span>
-                    <span class="sensor-val" id="study-val">00:00</span>
-                    <span class="sensor-sub" id="pir-status">Chưa có người</span>
-                </div>
-                <div class="sensor-tile">
-                    <span class="sensor-sub">Nhiệt Độ / Độ Ẩm</span>
-                    <span class="sensor-val" id="env-val">--°C</span>
-                    <span class="sensor-sub" id="hum-val">Độ ẩm: --%</span>
-                </div>
-                <div class="sensor-tile">
-                    <span class="sensor-sub">Cường Độ Sáng</span>
-                    <span class="sensor-val" id="lux-val">-- Lux</span>
-                    <span class="sensor-sub" id="press-val">-- hPa</span>
-                </div>
-            </div>
-
-            <div class="study-progress-bar">
-                <div class="study-progress-fill" id="study-progress"></div>
-            </div>
-
-            <div class="posture-banner" id="posture-banner">
-                <span id="posture-txt">Tư thế: Đang phân tích...</span>
-                <span id="posture-alert">[CHUẨN]</span>
-            </div>
-        </div>
-
-        <!-- Hardware Speaker & Audio Test -->
-        <div class="card">
-            <div class="card-title">Kiểm Tra Ngoại Vi Mạch</div>
-            <div class="action-row">
-                <button class="action-btn" onclick="testSpeakerChime()">🔔 Phát Tiếng Bíp</button>
-                <button class="action-btn" onclick="testSpeakerVoice()">🗣️ Lời Chào AI</button>
-            </div>
-        </div>
     </div>
 
     <script>
         let g_state = { power: true, brightness: 80, cct: 5000, mode: 0 };
+        let g_last_local_edit_ms = 0;
+        let g_lan_ip = "";
         let g_presets = [
             { name: "Học Tập", cct: 5000, br: 80 },
-            { name: "Làm Việc", cct: 4500, br: 90 },
-            { name: "Đọc Sách", cct: 3000, br: 70 },
-            { name: "Thư Giãn", cct: 2700, br: 50 },
-            { name: "Ban Đêm", cct: 2700, br: 20 },
-            { name: "Tập Trung", cct: 6000, br: 100 }
+            { name: "Đọc Sách", cct: 4000, br: 70 },
+            { name: "Máy Tính", cct: 4000, br: 40 },
+            { name: "Thư Giãn", cct: 3000, br: 35 },
+            { name: "Ban Đêm", cct: 2700, br: 10 },
+            { name: "Thủ Công", cct: 4000, br: 80 }
         ];
+
+        function copyLampUrl() {
+            const url = g_lan_ip ? `http://${g_lan_ip}` : "http://smartlamp.local";
+            if (navigator.clipboard) {
+                navigator.clipboard.writeText(url).then(() => alert("Đã sao chép: " + url));
+            } else {
+                prompt("Mở địa chỉ này trên Wi-Fi nhà:", url);
+            }
+        }
 
         let debounceTimer = null;
         function sendLampUpdate() {
+            g_last_local_edit_ms = Date.now();
             clearTimeout(debounceTimer);
             debounceTimer = setTimeout(() => {
                 fetch(`/api/lamp?pwr=${g_state.power ? 1 : 0}&br=${g_state.brightness}&cct=${g_state.cct}&mode=${g_state.mode}`)
@@ -554,8 +595,50 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
                 if (!res.ok) return;
                 const d = await res.json();
 
+                // 2-Way Sync Lamp Controls (reflect physical rotary knob & other LAN clients)
+                if (Date.now() - g_last_local_edit_ms > 1200) {
+                    g_state.power = !!d.power;
+                    if (d.brightness > 0) {
+                        g_state.brightness = d.brightness;
+                        document.getElementById('slider-br').value = d.brightness;
+                    }
+                    g_state.cct = d.cct;
+                    g_state.mode = d.mode;
+                    document.getElementById('br-val').innerText = `${d.brightness}%`;
+                    document.getElementById('slider-cct').value = d.cct;
+                    document.getElementById('cct-val').innerText = `${d.cct}K`;
+                    if (g_presets[d.mode]) {
+                        document.getElementById('mode-badge').innerText = g_presets[d.mode].name;
+                    }
+                    document.querySelectorAll('.preset-btn').forEach((b, i) => {
+                        b.classList.toggle('active', i === d.mode);
+                    });
+                    updatePowerUI();
+                }
+
+                // Network / LAN Access Info
+                if (d.wifi_connected && d.wifi_ip) {
+                    g_lan_ip = d.wifi_ip;
+                    document.getElementById('net-badge').innerText = 'WIFI LAN';
+                    document.getElementById('lan-ssid-txt').innerText = `✅ ${d.wifi_ssid || 'Wi-Fi Nhà'} (${d.wifi_ip})`;
+                    document.getElementById('lan-url-pill').innerText = `http://${d.wifi_ip}`;
+                } else {
+                    g_lan_ip = "";
+                    document.getElementById('net-badge').innerText = 'AP MODE';
+                    document.getElementById('lan-ssid-txt').innerText = 'Chưa nối Wi-Fi nhà (Đang dùng SmartLamp-AI)';
+                    document.getElementById('lan-url-pill').innerText = 'http://192.168.4.1';
+                }
+
+                // Battery / Power (INA219)
+                if (d.bat_pct !== undefined) {
+                    const srcTag = d.is_charging ? '⚡ Đang sạc' : (d.is_dc ? '🔌 Nguồn USB-C' : '🔋 Đang dùng pin');
+                    document.getElementById('bat-val').innerText = `${d.bat_pct}%`;
+                    document.getElementById('bat-sub').innerText = `${srcTag} • ${d.bat_v.toFixed(2)}V • ${d.bat_ma.toFixed(0)}mA`;
+                }
+
                 // Telemetry
                 document.getElementById('dist-val').innerText = `${d.dist.toFixed(1)} cm`;
+                document.getElementById('dist-tag').innerText = d.dist < 25 ? 'Quá gần (<25cm)' : (d.dist <= 65 ? 'Khoảng cách tốt' : 'Xa bàn học');
                 document.getElementById('env-val').innerText = `${d.temp.toFixed(1)}°C`;
                 document.getElementById('hum-val').innerText = `Độ ẩm: ${d.hum.toFixed(0)}%`;
                 document.getElementById('lux-val').innerText = `${d.lux.toFixed(0)} Lux`;
@@ -610,7 +693,8 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
             }
         }
 
-        setInterval(fetchSensorData, 200);
+        fetchSensorData();
+        setInterval(fetchSensorData, 500);
 
         // =====================================================================
         // REAL-TIME AUDIO VISUALIZER: WAVEFORM OSCILLOSCOPE & SPECTROGRAM FFT
@@ -1058,12 +1142,18 @@ inline void handle_api_data() {
     bool overdue = sensors.isOverdue();
     int mic_peak = (int)g_mic_last_peak;
 
-    char json_buf[512];
+    bool wifi_ok = (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0));
+    String ssid_safe = wifi_ok ? escape_json_str(WiFi.SSID()) : "";
+    String ip_safe   = wifi_ok ? WiFi.localIP().toString() : "";
+
+    char json_buf[768];
     snprintf(json_buf, sizeof(json_buf),
         "{\"power\":%s,\"brightness\":%d,\"cct\":%d,\"mode\":%d,"
         "\"dist\":%.1f,\"temp\":%.1f,\"hum\":%.1f,\"press\":%d,\"lux\":%.1f,"
         "\"motion\":%s,\"presence\":%s,\"session_sec\":%u,\"is_overdue\":%s,"
-        "\"mic_peak\":%d,\"mic_online\":%s}",
+        "\"mic_peak\":%d,\"mic_online\":%s,"
+        "\"bat_pct\":%d,\"bat_v\":%.2f,\"bat_ma\":%.1f,\"is_charging\":%s,\"is_dc\":%s,"
+        "\"wifi_connected\":%s,\"wifi_ssid\":\"%s\",\"wifi_ip\":\"%s\"}",
         (lighting.getBrightness() > 0) ? "true" : "false",
         lighting.getBrightness(),
         lighting.getCct(),
@@ -1074,7 +1164,15 @@ inline void handle_api_data() {
         sec,
         overdue ? "true" : "false",
         mic_peak,
-        g_mic_online ? "true" : "false"
+        g_mic_online ? "true" : "false",
+        power.getBatteryPercent(),
+        power.getVoltage(),
+        power.getCurrentMa(),
+        power.isCharging() ? "true" : "false",
+        power.isDirectDc() ? "true" : "false",
+        wifi_ok ? "true" : "false",
+        ssid_safe.c_str(),
+        ip_safe.c_str()
     );
 
     s_server.sendHeader("Access-Control-Allow-Origin", "*");

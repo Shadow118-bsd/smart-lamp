@@ -179,6 +179,15 @@ class TestOfflineReflexSourceCode(unittest.TestCase):
         self.assertIn("now - m_last_server_heartbeat_ms > 8000", self.code, "Server heartbeat timeout must be 8s")
         self.assertIn("recordServerHeartbeat", self.code, "Must have recordServerHeartbeat method")
 
+    def test_dark_arrival_chime_oled_safe(self):
+        """Verify Reflex #3 dark-arrival chime uses low amplitude (<=0.10) and shields OLED."""
+        m = re.search(r"play_tone\s*\(\s*1046\.5f\s*,\s*\d+\s*,\s*([0-9.]+)f?\s*\)", self.code)
+        self.assertIsNotNone(m, "Dark arrival chime play_tone(1046.5f, ...) not found")
+        amp = float(m.group(1))
+        self.assertLessEqual(amp, 0.10, f"Dark arrival chime amplitude {amp} exceeds 0.10 breadboard OLED safety limit")
+        self.assertGreaterEqual(self.code.count("enforce_hardware_shield()"), 3,
+                                "All 3 audio reflexes (hunch, overdue, dark arrival) must call enforce_hardware_shield()")
+
 
 if __name__ == "__main__":
     unittest.main()

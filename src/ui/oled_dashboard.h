@@ -8,6 +8,7 @@
 #include "../sensors_manager.h"
 #include "../lighting_manager.h"
 #include "../power_manager.h"
+#include "wifi_qr_bitmap.h"
 
 /*
  * ======================================================================================
@@ -252,6 +253,70 @@ inline void draw_save_toast() {
     atomic_display_flush();
 }
 
+// On-Demand Dual Static QR Screen (0 bytes RAM, 0 CPU QR generation):
+// - If already connected to Home Wi-Fi: shows static QR for http://smartlamp.local (direct control!)
+// - If not connected to Home Wi-Fi: shows static QR for SmartLamp-AI SoftAP (Wi-Fi setup)
+inline void draw_wifi_qr_screen() {
+    display.clearDisplay();
+    display.setTextWrap(false);
+    enforce_hardware_shield();
+
+    bool sta_ready = (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0));
+    const uint8_t* bmp = sta_ready ? LAN_URL_QR_BITMAP : WIFI_QR_BITMAP;
+    uint8_t mods = sta_ready ? LAN_URL_QR_MODULES : WIFI_QR_MODULES;
+    uint8_t pad = (uint8_t)((64 - (mods << 1)) >> 1); // 7px for 25x25, 3px for 29x29
+
+    // Left 64x64: White Quiet Zone + 2x scaled static QR modules from PROGMEM
+    display.fillRect(0, 0, 64, 64, SSD1306_WHITE);
+    for (uint8_t r = 0; r < mods; r++) {
+        uint16_t row_off = (uint16_t)r * WIFI_QR_ROW_BYTES;
+        for (uint8_t c = 0; c < mods; c++) {
+            uint8_t b = pgm_read_byte(&bmp[row_off + (c >> 3)]);
+            if (b & (0x80 >> (c & 7))) {
+                display.fillRect(pad + (c << 1), pad + (r << 1), 2, 2, SSD1306_BLACK);
+            }
+        }
+    }
+
+    // Right 64x64: Context-aware concise info
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(1);
+    if (sta_ready) {
+        display.setCursor(68, 2);
+        display.print(F("WEB LAN"));
+        display.drawFastHLine(68, 12, 58, SSD1306_WHITE);
+
+        display.setCursor(68, 16);
+        display.print(F("smartlamp"));
+        display.setCursor(68, 25);
+        display.print(F(".local"));
+
+        IPAddress ip = WiFi.localIP();
+        display.setCursor(68, 37);
+        display.printf("%u.%u.", ip[0], ip[1]);
+        display.setCursor(68, 45);
+        display.printf("%u.%u", ip[2], ip[3]);
+    } else {
+        display.setCursor(68, 2);
+        display.print(F("WIFI QR"));
+        display.drawFastHLine(68, 12, 58, SSD1306_WHITE);
+
+        display.setCursor(68, 17);
+        display.print(F("SmartLamp"));
+        display.setCursor(68, 26);
+        display.print(F("-AI"));
+
+        display.setCursor(68, 38);
+        display.print(F("12345678"));
+    }
+
+    display.drawFastHLine(68, 53, 58, SSD1306_WHITE);
+    display.setCursor(68, 56);
+    display.print(F("Click:Exit"));
+
+    atomic_display_flush();
+}
+
 inline void update_oled_display() {
     if (!g_oled_online) {
         static unsigned long s_last_oled_retry = 0;
@@ -268,6 +333,12 @@ inline void update_oled_display() {
         return;
     }
 
+    // On-Demand Wi-Fi Setup QR Screen (Double-Click to open, Single-Click to exit)
+    if (lighting.isQrScreenActive()) {
+        draw_wifi_qr_screen();
+        return;
+    }
+
     // 100% Smooth inline rendering: No curtain-drop popup overlays taking over the screen!
     if (lighting.isMenuActive()) {
         draw_menu_screen();
@@ -280,47 +351,86 @@ inline void update_oled_display() {
     enforce_hardware_shield();
 
     // -------------------------------------------------------------
-    // Header (y = 0): Live Lamp State + "WF" + "MS" + "CCT" + Battery Status
+    // Header (y = 0): Evenly spaced across 128px with battery icon tucked next to %
     // -------------------------------------------------------------
     display.setTextSize(1);
-    display.setCursor(0, 0);
+
+    // Prepare dynamic text buffers & exact pixel widths (6px/char, last char 5px visible)
+    char br_buf[6];
     if (lighting.getBrightness() == 0) {
-        display.print(F("OFF"));
+        strcpy(br_buf, "OFF");
     } else {
-        display.printf("%2d%%", lighting.getBrightness());
+        snprintf(br_buf, sizeof(br_buf), "%d%%", lighting.getBrightness());
     }
 
-    // WiFi status badge
-    display.setCursor(24, 0);
-    if (WiFi.status() == WL_CONNECTED) {
-        display.print(F("WF"));
-    } else {
-        display.print(F("--"));
-    }
+    const char* wf_str = (WiFi.status() == WL_CONNECTED) ? "WF" : "--";
 
-    // Mic & Speaker indicator badges (M = Mic, S = Speaker)
-    display.setCursor(40, 0);
-    display.printf("%c%c", g_mic_online ? (g_mic_active_listening ? 'M' : 'm') : '-', g_speaker_online ? 'S' : '-');
+    char ms_buf[4];
+    snprintf(ms_buf, sizeof(ms_buf), "%c%c",
+             g_mic_online ? (g_mic_active_listening ? 'M' : 'm') : '-',
+             g_speaker_online ? 'S' : '-');
 
-    // CCT Color Temperature badge (e.g. 4000K -> 4.0k)
-    display.setCursor(56, 0);
-    display.printf("%.1fk", (float)lighting.getCct() / 1000.0f);
+    char cct_buf[6];
+    snprintf(cct_buf, sizeof(cct_buf), "%.1fk", (float)lighting.getCct() / 1000.0f);
 
-    // Battery Icon & Percentage Display
     int bat_soc = power.getBatteryPercent();
     bool is_charging = power.isCharging();
+    bool is_dc = (!is_charging && power.isDirectDc());
+    bool has_pwr_badge = (is_charging || is_dc);
 
-    // Graphic Lightning bolt at x = 68
+    char pct_buf[6];
+    if (power.isLowBattery() && ((millis() / 500) % 2 == 0)) {
+        strcpy(pct_buf, "!LOW");
+    } else {
+        snprintf(pct_buf, sizeof(pct_buf), "%d%%", bat_soc);
+    }
+
+    int w1 = (int)strlen(br_buf) * 6 - 1;
+    int w2 = 11; // "WF" or "--"
+    int w3 = 11; // "MS"
+    int w4 = (int)strlen(cct_buf) * 6 - 1;
+    int pct_w = (int)strlen(pct_buf) * 6 - 1;
+    int src_w = has_pwr_badge ? 7 : 0; // 6px lightning/D + 1px gap to battery body
+    int w5 = src_w + 16 + 2 + pct_w;   // [badge] + [15px body + 1px nipple] + 2px gap + [pct]
+
+    int free_px = 128 - (w1 + w2 + w3 + w4 + w5);
+    if (free_px < 4) free_px = 4;
+    int g = free_px / 4;
+    int rem = free_px % 4;
+
+    int x1 = 0;
+    int x2 = x1 + w1 + g + (rem > 0 ? 1 : 0);
+    int x3 = x2 + w2 + g + (rem > 1 ? 1 : 0);
+    int x4 = x3 + w3 + g + (rem > 2 ? 1 : 0);
+    int x5 = 128 - w5;
+
+    // 1. Brightness / OFF
+    display.setCursor(x1, 0);
+    display.print(br_buf);
+
+    // 2. WiFi status badge
+    display.setCursor(x2, 0);
+    display.print(wf_str);
+
+    // 3. Mic & Speaker indicator badges
+    display.setCursor(x3, 0);
+    display.print(ms_buf);
+
+    // 4. CCT Color Temperature badge (e.g. 4.0k)
+    display.setCursor(x4, 0);
+    display.print(cct_buf);
+
+    // 5. Right-aligned Power & Battery cluster: [D/⚡] [||||]+ [XX%] (2px gap to %)
     if (is_charging) {
-        draw_lightning_bolt(68, 0);
-    } else if (power.isDirectDc()) {
-        display.setCursor(68, 0);
+        draw_lightning_bolt(x5, 0);
+    } else if (is_dc) {
+        display.setCursor(x5, 0);
         display.print(F("D"));
     }
 
-    // Battery Body Frame (at x = 78..93, width 15, height 8)
-    display.drawRect(78, 0, 15, 8, SSD1306_WHITE);
-    display.drawFastVLine(93, 2, 4, SSD1306_WHITE); // Battery nipple
+    int bat_x = x5 + src_w;
+    display.drawRect(bat_x, 0, 15, 8, SSD1306_WHITE);
+    display.drawFastVLine(bat_x + 15, 2, 4, SSD1306_WHITE); // Battery nipple
 
     // 0..4 Fill segments inside battery icon
     int num_bars = 0;
@@ -330,16 +440,12 @@ inline void update_oled_display() {
     else if (bat_soc > 10) num_bars = 1;
 
     for (int b = 0; b < num_bars; b++) {
-        display.fillRect(80 + (b * 3), 2, 2, 4, SSD1306_WHITE);
+        display.fillRect(bat_x + 2 + (b * 3), 2, 2, 4, SSD1306_WHITE);
     }
 
-    // Battery Percentage text (at x = 97..125)
-    display.setCursor(97, 0);
-    if (power.isLowBattery() && ((millis() / 500) % 2 == 0)) {
-        display.print(F("!LOW"));
-    } else {
-        display.printf("%3d%%", bat_soc);
-    }
+    // Battery Percentage text tightly adjacent (2px after nipple)
+    display.setCursor(bat_x + 18, 0);
+    display.print(pct_buf);
 
     // Header divider line
     display.drawFastHLine(0, 9, 128, SSD1306_WHITE);

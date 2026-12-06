@@ -214,14 +214,12 @@ inline void mic_stream_task(void* pvParameters) {
                     should_send_audio = true;
                 }
 
-                if (should_send_audio && WiFi.status() == WL_CONNECTED && g_udp_ready) {
-                    IPAddress target = (g_server_ip != IPAddress(0, 0, 0, 0)) ? g_server_ip : WiFi.broadcastIP();
-                    if (target != IPAddress(0, 0, 0, 0)) {
-                        udp_audio.beginPacket(target, UDP_AUDIO_PORT);
-                        udp_audio.write((const uint8_t*)tx_buffer, tx_count * 2);
-                        if (!udp_audio.endPacket()) {
-                            vTaskDelay(pdMS_TO_TICKS(15));
-                        }
+                if (should_send_audio && WiFi.status() == WL_CONNECTED && g_udp_ready && g_server_ip != IPAddress(0, 0, 0, 0)) {
+                    IPAddress target = g_server_ip;
+                    udp_audio.beginPacket(target, UDP_AUDIO_PORT);
+                    udp_audio.write((const uint8_t*)tx_buffer, tx_count * 2);
+                    if (!udp_audio.endPacket()) {
+                        vTaskDelay(pdMS_TO_TICKS(15));
                     }
                 }
                 tx_count = 0;

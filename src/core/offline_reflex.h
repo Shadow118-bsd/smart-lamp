@@ -91,7 +91,9 @@ public:
                 // Room is dark and lamp is currently OFF -> Auto Turn ON to Study Mode (80%, 4000K)
                 Serial.printf("[OFFLINE_REFLEX] Dark room arrival (%.1f Lux) -> Auto turn ON lamp!\n", ambient_lux);
                 lighting.setLampState(1, 80, 4000, 0, false); // Dynamic reflex: don't commit flash & don't obscure OLED
-                play_tone(1046.5f, 100, 0.25f); // Gentle arrival chime
+                // Keep arrival chime low-current (<=0.08) + shield OLED to prevent 3.3V rail sag when LED turns ON simultaneously
+                play_tone(1046.5f, 80, 0.08f);
+                enforce_hardware_shield();
             }
         }
         m_prev_presence = curr_presence;

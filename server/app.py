@@ -70,6 +70,17 @@ def get_local_lan_ip():
     return ip
 
 
+def get_subnet_broadcast_ip(lan_ip):
+    """Derives /24 subnet broadcast (e.g. 192.168.1.255) from primary LAN IPv4 for Windows multi-NIC reliability."""
+    try:
+        parts = lan_ip.split(".")
+        if len(parts) == 4 and lan_ip != "127.0.0.1":
+            return f"{parts[0]}.{parts[1]}.{parts[2]}.255"
+    except Exception:
+        pass
+    return None
+
+
 class LanDiscoveryManager:
     """Manages UDP discovery broadcasts and incoming ACK handshakes."""
     def __init__(self):
@@ -83,10 +94,15 @@ class LanDiscoveryManager:
 
     def send_discover_broadcast(self):
         msg = b"[SHINE_DISCOVER]"
-        try:
-            self.sock.sendto(msg, (BROADCAST_IP, UDP_DISCOVERY_PORT))
-        except Exception as e:
-            pass
+        targets = [BROADCAST_IP]
+        subnet_bcast = get_subnet_broadcast_ip(get_local_lan_ip())
+        if subnet_bcast and subnet_bcast not in targets:
+            targets.append(subnet_bcast)
+        for target_ip in targets:
+            try:
+                self.sock.sendto(msg, (target_ip, UDP_DISCOVERY_PORT))
+            except Exception:
+                pass
 
     def send_lamp_command(self, cmd_str):
         with g_lock:

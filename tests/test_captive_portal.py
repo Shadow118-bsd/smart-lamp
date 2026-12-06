@@ -79,6 +79,24 @@ class TestCaptivePortalSourceCode(unittest.TestCase):
         self.assertIn(f"P:{pwd};", qr_string)
         self.assertTrue(qr_string.endswith(";;"))
 
+    def test_non_blocking_async_wifi_scan_and_dns_cleanup(self):
+        """Verify Wi-Fi scan is async (never blocks loop/OLED), frees scan RAM, and stops DNS after STA connect."""
+        self.assertIn("WiFi.scanNetworks(true", self.source_text, "Must use async WiFi.scanNetworks(true, ...)")
+        self.assertNotIn("WiFi.scanNetworks(false", self.source_text, "Blocking WiFi.scanNetworks(false) freezes OLED")
+        self.assertIn("WiFi.scanDelete()", self.source_text, "Must free Wi-Fi scan DRAM buffer via scanDelete()")
+        self.assertIn("stop_captive_portal_dns()", self.source_text, "Must stop DNS server once STA connects")
+
+    def test_wifi_credentials_verified_before_saving_nvs(self):
+        """Verify wrong Wi-Fi password is NOT blindly reported as OK or committed to NVS before WL_CONNECTED."""
+        self.assertIn('"/api/wifi/status"', self.source_text, "Must expose /api/wifi/status polling endpoint")
+        self.assertIn("pollWifiStatus", self.source_text, "UI must poll real connection status instead of fake success")
+        self.assertIn("WIFI_PROV_FAILED", self.source_text, "Must track explicit FAILED state on wrong password/timeout")
+        # Extract handle_api_wifi_save body and ensure it does NOT commit to NVS prematurely
+        m = re.search(r"void\s+handle_api_wifi_save\s*\([^)]*\)\s*\{(.*?)\n\}", self.source_text, re.DOTALL)
+        self.assertIsNotNone(m, "handle_api_wifi_save not found")
+        self.assertNotIn("store_wifi_credentials", m.group(1),
+                         "handle_api_wifi_save must NOT save credentials to NVS before real Wi-Fi verification")
+
 
 if __name__ == "__main__":
     unittest.main()

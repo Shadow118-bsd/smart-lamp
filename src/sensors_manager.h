@@ -43,6 +43,7 @@ public:
           m_motion_detected(false),
           m_presence(false),
           m_consecutive_8190(0),
+          m_consecutive_close(0),
           m_consecutive_tof_timeouts(0),
           m_empty_desk_start_ms(0),
           m_session_start_ms(0),
@@ -77,7 +78,7 @@ public:
 
         // 3. Initialize VL53L0X Distance Sensor (Standard Desk Profile 3cm - 120cm)
         m_tof.setBus(m_wire);
-        m_tof.setTimeout(500); // 500ms timeout: Tolerates SSD1306 OLED frame transfers (~95ms) on shared I2C bus
+        m_tof.setTimeout(150); // 150ms timeout: Tolerates SSD1306 OLED frame transfers (~95ms) without stalling loop()
         if (m_tof.init()) {
             m_tof_online = true;
             // Standard timing budget (50ms) for stable desk sensing without saturating at close range (<20cm)
@@ -136,22 +137,41 @@ public:
                 if (timed_out || dist_mm == 65535) {
                     // Ignore transient I2C frame delays (e.g. during SSD1306 OLED refresh on shared 100kHz I2C bus)
                     m_consecutive_tof_timeouts++;
-                    if (m_consecutive_tof_timeouts >= 20) {
-                        // Real I2C deadlock (>1.2s of continuous timeout): recover continuous ranging
+                    if (m_consecutive_tof_timeouts == 3) {
+                        // Stage 1 Recovery (~0.5s): Clear stuck interrupt flag (SYSTEM_INTERRUPT_CLEAR 0x0B) & restart continuous mode
+                        m_tof.writeReg(0x0B, 0x01);
                         m_tof.stopContinuous();
                         delay(5);
                         m_tof.startContinuous(50);
+                        Serial.println(F("[VL53L0X] Recovery Stage 1: Cleared interrupt & restarted continuous mode."));
+                    } else if (m_consecutive_tof_timeouts >= 6) {
+                        // Stage 2 Recovery (~1.0s): Internal soft-reset (0xBF) + full re-init after brown-out / I2C deadlock
+                        m_tof.writeReg(0xBF, 0x00);
+                        delay(5);
+                        m_tof.writeReg(0xBF, 0x01);
+                        delay(5);
+                        m_tof.setTimeout(150);
+                        if (m_tof.init()) {
+                            m_tof.setMeasurementTimingBudget(50000);
+                            m_tof.startContinuous(50);
+                            Serial.println(F("[VL53L0X] Recovery Stage 2: Soft-reset & full re-init SUCCESS!"));
+                        } else {
+                            Serial.println(F("[VL53L0X] Recovery Stage 2: Re-init failed, will retry..."));
+                        }
                         m_consecutive_tof_timeouts = 0;
-                        Serial.println(F("[VL53L0X] Recovery: Reset continuous mode after sustained I2C deadlock!"));
                     }
                 } else if (dist_mm == 0 || dist_mm < 35) {
-                    // Touching lens or facedown on table (< 3.5cm) -> Instant clamp to 1.0cm [CUI SAT!]
+                    // Debounce transient I2C/zero-read glitches (require 3 consecutive close readings before clamping to 1.0cm)
                     m_consecutive_tof_timeouts = 0;
                     m_consecutive_8190 = 0;
-                    m_raw_distance_cm = 1.0f;
-                    m_distance_cm = 1.0f;
+                    if (m_consecutive_close < 255) m_consecutive_close++;
+                    if (m_consecutive_close >= 3) {
+                        m_raw_distance_cm = 1.0f;
+                        m_distance_cm = 1.0f;
+                    }
                 } else if (dist_mm >= 8190) {
                     m_consecutive_tof_timeouts = 0;
+                    m_consecutive_close = 0;
                     m_consecutive_8190++;
 
                     // 8190/8191 occurs when:
@@ -174,6 +194,7 @@ public:
                     // Valid measurement in millimeters (35mm to 1200mm)
                     m_consecutive_tof_timeouts = 0;
                     m_consecutive_8190 = 0;
+                    m_consecutive_close = 0;
                     m_raw_distance_cm = dist_mm / 10.0f;
                     // Responsive filter: 60% new value, 40% history
                     m_distance_cm = (0.60f * m_raw_distance_cm) + (0.40f * m_distance_cm);
@@ -335,6 +356,7 @@ private:
     bool m_presence;
 
     uint8_t m_consecutive_8190;
+    uint8_t m_consecutive_close;
     uint8_t m_consecutive_tof_timeouts;
     unsigned long m_empty_desk_start_ms;
     unsigned long m_session_start_ms;

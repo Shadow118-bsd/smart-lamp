@@ -24,6 +24,38 @@ BUILD_DIR = r"C:\tmp_pio_smart_lamp\build\esp32-s3-devkitm-1"
 BOOT_APP0 = r"C:\Users\buith\.platformio\packages\framework-arduinoespressif32\tools\partitions\boot_app0.bin"
 
 
+def detect_esp32_port(default_port=PORT):
+    """Tự động dò cổng COM của ESP32-S3 (VID:303A) để vẫn chạy đúng nếu đổi lỗ cắm USB."""
+    try:
+        import serial.tools.list_ports
+        for p in serial.tools.list_ports.comports():
+            if "303A" in (p.hwid or "").upper():
+                return p.device
+    except Exception:
+        pass
+    return default_port
+
+
+def build_flash_cmd(port, before_mode, bootloader, partitions, firmware):
+    return [
+        sys.executable, ESPTOOL_PY,
+        "--chip", "esp32s3",
+        "--port", port,
+        "--baud", "460800",
+        "--connect-attempts", "3",
+        "--before", before_mode,
+        "--after", "watchdog_reset",
+        "write_flash", "-z",
+        "--flash_mode", "dio",
+        "--flash_freq", "80m",
+        "--flash_size", "4MB",
+        "0x0000", bootloader,
+        "0x8000", partitions,
+        "0xe000", BOOT_APP0,
+        "0x10000", firmware
+    ]
+
+
 def trigger_bootloader(port):
     print(f"[*] Kích hoạt Bootloader tự động qua cổng {port} (1200 Baud Touch)...")
     try:
@@ -61,55 +93,37 @@ def main():
             sys.exit(1)
 
     # 2. Nạp flash trực tiếp qua USB-Serial-JTAG
-    print("\n[*] [2/3] Chuẩn bị nạp firmware vào ESP32-S3 qua cổng " + PORT + "...")
+    active_port = detect_esp32_port(PORT)
+    print(f"\n[*] [2/3] Chuẩn bị nạp firmware vào ESP32-S3 qua cổng {active_port}...")
     bootloader = os.path.join(BUILD_DIR, "bootloader.bin")
     partitions = os.path.join(BUILD_DIR, "partitions.bin")
     firmware = os.path.join(BUILD_DIR, "firmware.bin")
 
-    # Kích hoạt Bootloader tự động qua Serial phần mềm trước để không cần bấm nút vật lý
-    trigger_bootloader(PORT)
-    time.sleep(0.5)
+    # Thử USB Reset chuẩn trước (nhanh và tránh kẹt Windows USB-CDC Write timeout)
+    res_flash = subprocess.run(build_flash_cmd(active_port, "usb_reset", bootloader, partitions, firmware), text=True)
 
-    cmd = [
-        sys.executable, ESPTOOL_PY,
-        "--chip", "esp32s3",
-        "--port", PORT,
-        "--baud", "460800",
-        "--connect-attempts", "3",
-        "--before", "no_reset",
-        "--after", "watchdog_reset",
-        "write_flash", "-z",
-        "--flash_mode", "dio",
-        "--flash_freq", "80m",
-        "--flash_size", "4MB",
-        "0x0000", bootloader,
-        "0x8000", partitions,
-        "0xe000", BOOT_APP0,
-        "0x10000", firmware
-    ]
-
-    res_flash = subprocess.run(cmd, text=True)
     if res_flash.returncode != 0:
-        print("\n[!] Thử lại với cơ chế USB Reset chuẩn...")
-        cmd_fallback = list(cmd)
-        cmd_fallback[cmd_fallback.index("--before") + 1] = "usb_reset"
-        res_flash = subprocess.run(cmd_fallback, text=True)
+        print("\n[!] Thử lại bằng 1200 Baud Touch + no_reset...")
+        active_port = detect_esp32_port(active_port)
+        trigger_bootloader(active_port)
+        time.sleep(0.5)
+        res_flash = subprocess.run(build_flash_cmd(active_port, "no_reset", bootloader, partitions, firmware), text=True)
 
     if res_flash.returncode != 0:
         print("\n" + "=" * 70)
-        print("  👉 VUI LÒNG THAO TÁC TRÊN ĐÈN (NẾU USB ĐANG CHỜ RESET):")
-        print("     1. Bấm và GIỮ CHẶT nút BOOT (nút 0 trên mạch ESP32-S3)")
-        print("     2. Bấm nhả nút RST (Reset / EN) 1 cái")
-        print("     3. THẢ nút BOOT ra")
-        print("  Tool đang tự động lắng nghe và sẽ nạp ngay khi chip chuyển chế độ...")
+        print("  👉 VUI LÒNG ĐƯA MẠCH VÀO DOWNLOAD MODE (100% ĂN NGAY):")
+        print("     1. Rút cáp USB (và tạm ngắt nguồn pin ngoài nếu có)")
+        print("     2. Bấm và GIỮ CHẶT nút BOOT (nút 0 trên mạch ESP32-S3)")
+        print("     3. Vẫn giữ BOOT, CẮM cáp USB vào máy tính")
+        print("     4. Đợi 1 giây rồi THẢ nút BOOT ra")
+        print("  Tool đang tự động dò cổng ESP32-S3 và sẽ nạp ngay lập tức...")
         print("=" * 70)
 
         for attempt in range(1, 81):
-            print(f"[*] Đang dò tìm ESP32-S3 Bootloader (Lần thử {attempt}/80)... Vui lòng Bấm & Giữ BOOT -> Nhấp RST -> Thả BOOT")
+            active_port = detect_esp32_port(active_port)
+            print(f"[*] Đang dò ESP32-S3 Bootloader trên {active_port} (Lần thử {attempt}/80)...")
             time.sleep(1.0)
-            cmd_retry = list(cmd)
-            cmd_retry[cmd_retry.index("--before") + 1] = "no_reset"
-            res_flash = subprocess.run(cmd_retry, text=True)
+            res_flash = subprocess.run(build_flash_cmd(active_port, "no_reset", bootloader, partitions, firmware), text=True)
             if res_flash.returncode == 0:
                 break
 
@@ -119,10 +133,11 @@ def main():
         print("=" * 70)
         print("\n[*] [3/3] Đang chờ ESP32 khởi động & ổn định bus I2C (6 giây)...")
         time.sleep(6.0)
+        active_port = detect_esp32_port(active_port)
         hw_verifier = os.path.join(os.path.dirname(__file__), "tests", "verify_hardware_post_flash.py")
         if os.path.exists(hw_verifier):
-            print("[*] Đang tự động kiểm tra toàn bộ cảm biến (VL53L0X, BME280, PIR, INA219) & OLED...")
-            res_hw = subprocess.run([sys.executable, hw_verifier, "--port", PORT, "--listen", "4.0"])
+            print(f"[*] Đang tự động kiểm tra toàn bộ cảm biến (VL53L0X, BME280, PIR, INA219) & OLED trên {active_port}...")
+            res_hw = subprocess.run([sys.executable, hw_verifier, "--port", active_port, "--listen", "4.0"])
             if res_hw.returncode != 0:
                 print("⚠️ CẢNH BÁO: Phát hiện bất thường phần cứng/cảm biến sau khi nạp code! Hãy kiểm tra bảng trên.")
         mirror_tool = os.path.join(os.path.dirname(__file__), "tools", "capture_oled_mirror.py")

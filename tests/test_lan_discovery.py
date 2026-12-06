@@ -128,6 +128,7 @@ class TestLanDiscoverySourceCode(unittest.TestCase):
         self.assertIn("/api/control", code)
         self.assertIn("/api/chime", code)
         self.assertIn("http.server", code)
+        self.assertIn("get_subnet_broadcast_ip", code, "Server must also send subnet broadcast for Windows multi-NIC LAN")
         self.assertNotIn("flask", code.lower(), "Must use Python standard library without Flask pip dependency")
 
 
