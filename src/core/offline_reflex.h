@@ -29,6 +29,7 @@ public:
           m_hunch_start_ms(0),
           m_last_overdue_alert_ms(0),
           m_prev_presence(false),
+          m_absent_since_ms(0),
           m_last_server_heartbeat_ms(0) {}
 
     void begin() {
@@ -82,19 +83,28 @@ public:
             }
         }
 
-        // 4. REFLEX #3: Adaptive Dark Arrival (Auto ON when user sits in dark room < 50 Lux)
+        // 4. REFLEX #3: Adaptive Dark Arrival (Auto ON only after genuine >=60s absence in dark room < 50 Lux)
+        // Requiring >=60s absence prevents brief 4s ToF dropouts/leaning back from turning lamp back ON right after user turned it OFF!
         bool curr_presence = sensors.isPresence();
-        if (curr_presence && !m_prev_presence) {
-            // User just arrived at desk!
-            float ambient_lux = sensors.getLux();
-            if (ambient_lux < 50.0f && lighting.getBrightness() == 0) {
-                // Room is dark and lamp is currently OFF -> Auto Turn ON to Study Mode (80%, 4000K)
-                Serial.printf("[OFFLINE_REFLEX] Dark room arrival (%.1f Lux) -> Auto turn ON lamp!\n", ambient_lux);
-                lighting.setLampState(1, 80, 4000, 0, false); // Dynamic reflex: don't commit flash & don't obscure OLED
-                // Keep arrival chime low-current (<=0.08) + shield OLED to prevent 3.3V rail sag when LED turns ON simultaneously
-                play_tone(1046.5f, 80, 0.08f);
-                enforce_hardware_shield();
+        if (!curr_presence) {
+            if (m_absent_since_ms == 0) {
+                m_absent_since_ms = now;
             }
+        } else {
+            if (!m_prev_presence && m_absent_since_ms > 0 && (now - m_absent_since_ms >= 60000)) {
+                // User genuinely arrived back at desk after >= 60s absence!
+                float ambient_lux = sensors.getLux();
+                if (ambient_lux < 50.0f && lighting.getBrightness() == 0) {
+                    // Room is dark and lamp is currently OFF -> Auto Turn ON to Study Mode (80%, 4000K)
+                    Serial.printf("[OFFLINE_REFLEX] Dark room arrival (%.1f Lux, absent %lus) -> Auto turn ON lamp!\n",
+                                  ambient_lux, (now - m_absent_since_ms) / 1000UL);
+                    lighting.setLampState(1, 80, 4000, 0, false); // Dynamic reflex: don't commit flash & don't obscure OLED
+                    // Keep arrival chime low-current (<=0.08) + shield OLED to prevent 3.3V rail sag when LED turns ON simultaneously
+                    play_tone(1046.5f, 80, 0.08f);
+                    enforce_hardware_shield();
+                }
+            }
+            m_absent_since_ms = 0;
         }
         m_prev_presence = curr_presence;
     }
@@ -127,6 +137,7 @@ private:
     unsigned long m_hunch_start_ms;
     unsigned long m_last_overdue_alert_ms;
     bool m_prev_presence;
+    unsigned long m_absent_since_ms;
     unsigned long m_last_server_heartbeat_ms;
 };
 

@@ -56,12 +56,15 @@
   - **Dòng 2 (`y = 23`):** Khoảng cách ngồi (`cm`) + nhãn đánh giá tư thế (`[CUI SAT!]`, `[CHUAN]`, `[NGOI XA]`, `[ROI BAN]`).
   - **Dòng 3 (`y = 34`):** Trạng thái chuyển động PIR & hiện diện (`CO NGUOI` / `TRONG`).
   - **Dòng 4–5 (`y = 45..63`):** Bộ đếm thời gian phiên học + **thanh tiến độ 45 phút cố định tại Page 7**.
-- **Màn hình mã QR tĩnh 2 chế độ (`src/ui/wifi_qr_bitmap.h` — `216 byte PROGMEM`, `0 byte DRAM`, `0% CPU`):**
-  - **Chế độ 1 — `WIFI QR` (khi đèn chưa kết nối Wi-Fi nhà):** Tự cách ly SoftAP `SmartLamp-AI` / `12345678` kênh 1 (`192.168.4.1`, DHCP sạch) và hiện QR kết nối thẳng vào Wi-Fi đèn để cấu hình.
-  - **Chế độ 2 — `WEB LAN` (khi đèn đã có Wi-Fi nhà):** **Không ngắt Wi-Fi nhà**, hiện QR `http://smartlamp.local` kèm địa chỉ IP LAN hiện tại để bất kỳ điện thoại nào cùng mạng Wi-Fi quét vào thẳng trang điều khiển đèn mà **không cần nạp lại Wi-Fi**.
-  - Tự động thoát màn hình QR sau `60 giây` để chống burn-in OLED (hoặc bấm nút 1 lần để thoát ngay); khóa xoay núm khi đang hiện QR để tránh chỉnh đèn nhầm.
-- **Kiến trúc chống giật/nhòe phần cứng:**
-  - Thay thế hoàn toàn `Adafruit_SSD1306::display()` bằng `atomic_display_flush()` ở **Page Addressing Mode** (`0x20 0x02`) kết hợp `enforce_hardware_shield()` gói trong 1 phiên I2C nguyên tử duy nhất trước và sau mỗi khung hình.
+- **Màn hình 1 mã QR duy nhất thông minh (`src/ui/wifi_qr_bitmap.h` — `0 byte DRAM`, `0% CPU`):**
+  - Luôn hiển thị **1 mã QR Wi-Fi chuẩn duy nhất** (`SmartLamp-AI` / `12345678`) giúp **100% điện thoại Android & iOS tự động kết nối ngay không cần vào Cài đặt Wi-Fi** (loại bỏ lỗi điện thoại không phân giải được `.local` mDNS).
+  - Ngay khi quét, Captive Portal DNS tự bung trang web và **ESP32 tự rẽ nhánh theo trạng thái Wi-Fi của đèn**:
+    - Đèn **chưa có Wi-Fi nhà** (`SETUP QR`): mở thẳng trang `/wifi` để chọn & nạp Wi-Fi.
+    - Đèn **đã có Wi-Fi nhà** (`WIFI OK` + hiện kèm IP số LAN trên OLED): giữ nguyên Wi-Fi nhà và mở thẳng trang `/` điều khiển đèn & xem thông số cảm biến (không bắt nạp lại Wi-Fi).
+  - Giữ cố định màn hình QR cho tới khi người dùng **bấm nút xoay 1 lần** để quay về màn hình thông số chính (khóa xoay núm và nhấn giữ khi đang hiện QR để tránh chỉnh đèn nhầm).
+- **Kiến trúc khởi động ổn định nguồn & chống giật/tắt đen OLED:**
+  - **Khởi động giữ màn Chào ổn định mạch:** Sáng ngay màn hình chào `SMART DESK LAMP / CHAO BAN!` sau `400 ms` → giữ yên màn hình chào trong lúc Wi-Fi kết nối + Loa phát chuông & lời chào AI + tái neo OLED sạch sau xung dòng → khởi tạo cảm biến trên bus yên tĩnh & giữ màn chào thêm `1.8 giây` làm ấm hội tụ số liệu → chuyển mượt thẳng vào Dashboard thông số chuẩn.
+  - Thay thế hoàn toàn `Adafruit_SSD1306::display()` bằng `atomic_display_flush()` ở **Page Addressing Mode** (`0x20 0x02`) kết hợp `enforce_hardware_shield()` có kèm bật lại **Charge Pump (`0x8D 0x14`)** trong 1 phiên I2C nguyên tử duy nhất (nếu gặp sụt áp/nhiễu làm đen màn hình thì tự bật sáng lại ngay sau `0.3s`).
   - Giới hạn công suất phát Wi-Fi ở `WIFI_POWER_8_5dBm` và tắt `setAutoReconnect(false)` chống sụt áp đường `3.3V` trên breadboard.
   - Tần số làm tươi thích ứng: `100 ms` khi đang xoay/thao tác, `300 ms` khi nhàn rỗi (nhường băng thông I2C 100kHz cho VL53L0X).
 
@@ -72,7 +75,7 @@
 - **Cảm biến khoảng cách Laser VL53L0X (`0x29`):**
   - Hồ sơ chuẩn bàn học (`50 ms` timing budget, `3.5–120 cm`), lọc mượt EMA (`0.60` mới + `0.40` cũ).
   - Chống nhiễu giả `1.0 cm` bằng bộ đếm xác nhận `3 khung hình liên tiếp` (`m_consecutive_close`) trước khi kẹp cực cận; giữ giá trị cũ `< 6 khung` khi dropout thoáng qua rồi mới trượt về `120 cm`.
-  - **Tự phục hồi 2 tầng khi treo `65535` (timeout `150 ms`):** Tầng 1 (3 lần timeout) xóa cờ ngắt & khởi động lại đo liên tục; Tầng 2 (6 lần timeout) soft-reset nội bộ thanh ghi `0xBF` + tái khởi tạo `m_tof.init()`.
+  - **Tự phục hồi 2 tầng + giãn nhịp bảo vệ bus I2C (`5 giây` backoff):** Tầng 1 (3 lần timeout) xóa cờ ngắt & khởi động lại đo liên tục; Tầng 2 (6 lần timeout) soft-reset `0xBF` + tái khởi tạo `m_tof.init()`. Nếu cảm biến đang lỏng dây/lỗi `Error -1`, tự giãn nhịp thử lại mỗi `5 giây` để không làm nghẽn bus I2C của OLED và tự nhả kẹt `1.0 cm` (tránh kêu còi giả).
 - **Hợp nhất hiện diện (Presence Fusion) & Bộ đếm học tập:**
   - Kết hợp PIR (`GPIO 7`) + ToF để xác định chính xác người đang ngồi học, giữ trạng thái khi ngồi yên đọc sách, và kết thúc phiên nhanh khi rời bàn.
 - **3 Phản xạ tự động Edge-First chạy thẳng trên ESP32 (không cần Internet hay PC):**
@@ -84,7 +87,8 @@
 
 ## 5. Cấu hình Wi-Fi (Captive Portal) & Web App Điều khiển Local LAN
 
-- **Cổng cấu hình Wi-Fi thông minh (`/wifi`, `src/network/captive_portal.h`):**
+- **Cổng cấu hình Wi-Fi thông minh & tự rẽ nhánh 1-QR (`/wifi`, `src/network/captive_portal.h`):**
+  - Tự rẽ nhánh thông minh tại Captive Portal: nếu đèn **đã kết nối Wi-Fi nhà** (`WL_CONNECTED`) thì tự chuyển thẳng sang trang điều khiển & xem thông số (`/`), còn **chưa có Wi-Fi nhà** mới mở trang nạp Wi-Fi (`/wifi`).
   - Tự bật DNS Captive Portal khi mở QR cấu hình ở chế độ SoftAP (`SmartLamp-AI` / `192.168.4.1`).
   - Quét danh sách Wi-Fi xung quanh theo cơ chế **bất đồng bộ (non-blocking)** không làm treo vòng lặp chính hay OLED.
   - **Kiểm tra kết nối Wi-Fi thực tế trước khi lưu NVS:** Khi nhập SSID/Mật khẩu, giao diện thăm dò `GET /api/wifi/status` cho đến khi ESP32 thật sự nhận IP (`WL_CONNECTED`).

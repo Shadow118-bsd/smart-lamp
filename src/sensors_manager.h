@@ -44,7 +44,12 @@ public:
           m_presence(false),
           m_consecutive_8190(0),
           m_consecutive_close(0),
+          m_consecutive_valid(0),
           m_consecutive_tof_timeouts(0),
+          m_tof_med_idx(0),
+          m_tof_med_filled(false),
+          m_tof_next_retry_ms(0),
+          m_last_tof_ready_ms(0),
           m_empty_desk_start_ms(0),
           m_session_start_ms(0),
           m_last_motion_ms(0),
@@ -55,6 +60,7 @@ public:
           m_last_tof_debug_ms(0)
     {
         memset(m_telemetry_json, 0, sizeof(m_telemetry_json));
+        m_tof_med[0] = m_tof_med[1] = m_tof_med[2] = 45.0f;
     }
 
     void begin(TwoWire* wire = &Wire) {
@@ -76,16 +82,21 @@ public:
             Serial.println(F("[BME280] Not detected on 0x76/0x77."));
         }
 
-        // 3. Initialize VL53L0X Distance Sensor (Standard Desk Profile 3cm - 120cm)
+        // 3. Initialize VL53L0X Distance Sensor (Fast 20Hz Non-Blocking Standard Desk Profile 3.5cm - 120cm)
         m_tof.setBus(m_wire);
-        m_tof.setTimeout(150); // 150ms timeout: Tolerates SSD1306 OLED frame transfers (~95ms) without stalling loop()
+        m_tof.setTimeout(500); // 500ms during init() so SPAD/VHV/Phase calibration never times out on 100kHz I2C
         if (m_tof.init()) {
             m_tof_online = true;
-            // Standard timing budget (50ms) for stable desk sensing without saturating at close range (<20cm)
+            m_tof.setTimeout(150);
+            // Factory 0.25 MCPS signal limit + 50ms Standard Desk Profile (zero phantom noise jumps & zero <20cm saturation)
+            // Back-to-back continuous mode (0) delivers ~20 FPS (~50ms fast response) with ZERO I2C busy-wait!
+            m_tof.setSignalRateLimit(0.25f);
             m_tof.setMeasurementTimingBudget(50000);
-            m_tof.startContinuous(50);
-            Serial.println(F("[VL53L0X] ONLINE Standard Profile (0x29)"));
+            m_tof.startContinuous(0);
+            m_last_tof_ready_ms = millis();
+            Serial.println(F("[VL53L0X] ONLINE Fast 20Hz Non-Blocking Desk Profile (0x29, 50ms, 0.25 MCPS, HW Status Gate)"));
         } else {
+            m_tof.setTimeout(150);
             Serial.println(F("[VL53L0X] Not detected on 0x29."));
         }
 
@@ -118,8 +129,8 @@ public:
     void update() {
         unsigned long now = millis();
 
-        // Fast Polling (Every 60ms) -> PIR + ToF Distance
-        if (now - m_last_fast_poll_ms >= 60) {
+        // Fast Non-Blocking Polling (Every 30ms) -> PIR + 25Hz VL53L0X Data-Ready Read (ZERO blocking I2C spin!)
+        if (now - m_last_fast_poll_ms >= 30) {
             m_last_fast_poll_ms = now;
 
             // --- 1. PIR Motion Sensor Read ---
@@ -129,80 +140,150 @@ public:
                 m_last_motion_ms = now;
             }
 
-            // --- VL53L0X Laser Distance with Anti-Spiking Hysteresis ---
-            if (m_tof_online) {
-                uint16_t dist_mm = m_tof.readRangeContinuousMillimeters();
-                bool timed_out = m_tof.timeoutOccurred();
-
-                if (timed_out || dist_mm == 65535) {
-                    // Ignore transient I2C frame delays (e.g. during SSD1306 OLED refresh on shared 100kHz I2C bus)
-                    m_consecutive_tof_timeouts++;
-                    if (m_consecutive_tof_timeouts == 3) {
-                        // Stage 1 Recovery (~0.5s): Clear stuck interrupt flag (SYSTEM_INTERRUPT_CLEAR 0x0B) & restart continuous mode
-                        m_tof.writeReg(0x0B, 0x01);
-                        m_tof.stopContinuous();
-                        delay(5);
-                        m_tof.startContinuous(50);
-                        Serial.println(F("[VL53L0X] Recovery Stage 1: Cleared interrupt & restarted continuous mode."));
-                    } else if (m_consecutive_tof_timeouts >= 6) {
-                        // Stage 2 Recovery (~1.0s): Internal soft-reset (0xBF) + full re-init after brown-out / I2C deadlock
-                        m_tof.writeReg(0xBF, 0x00);
-                        delay(5);
-                        m_tof.writeReg(0xBF, 0x01);
-                        delay(5);
-                        m_tof.setTimeout(150);
-                        if (m_tof.init()) {
-                            m_tof.setMeasurementTimingBudget(50000);
-                            m_tof.startContinuous(50);
-                            Serial.println(F("[VL53L0X] Recovery Stage 2: Soft-reset & full re-init SUCCESS!"));
-                        } else {
-                            Serial.println(F("[VL53L0X] Recovery Stage 2: Re-init failed, will retry..."));
-                        }
+            // --- VL53L0X Laser Distance: 25Hz Non-Blocking Data-Ready + 3-Point Median + Fast Hysteresis ---
+            if (m_tof_online && (m_tof_next_retry_ms == 0 || now >= m_tof_next_retry_ms)) {
+                if (m_tof_next_retry_ms != 0) {
+                    // Backoff window expired -> attempt full re-init with 500ms calibration timeout
+                    m_tof_next_retry_ms = 0;
+                    if (recoverTofStage2()) {
                         m_consecutive_tof_timeouts = 0;
-                    }
-                } else if (dist_mm == 0 || dist_mm < 35) {
-                    // Debounce transient I2C/zero-read glitches (require 3 consecutive close readings before clamping to 1.0cm)
-                    m_consecutive_tof_timeouts = 0;
-                    m_consecutive_8190 = 0;
-                    if (m_consecutive_close < 255) m_consecutive_close++;
-                    if (m_consecutive_close >= 3) {
-                        m_raw_distance_cm = 1.0f;
-                        m_distance_cm = 1.0f;
-                    }
-                } else if (dist_mm >= 8190) {
-                    m_consecutive_tof_timeouts = 0;
-                    m_consecutive_close = 0;
-                    m_consecutive_8190++;
-
-                    // 8190/8191 occurs when:
-                    // 1) Target out of range / open space / sky (dist > 1.2m)
-                    // 2) Target abruptly withdrawn into open air
-                    // 3) Momentary head turn or hand gesture dropout
-
-                    if (m_consecutive_8190 < 6) {
-                        // Hold previous distance for first ~300ms (up to 5 frames)
-                        // to bridge transient angle dropouts or quick gestures.
-                        // DO NOT clamp to 1.0cm!
+                        m_last_tof_ready_ms = now;
+                        Serial.println(F("[VL53L0X] Backoff Recovery: Full re-init SUCCESS!"));
                     } else {
-                        // Sustained 8190 (>= 6 frames, > 300ms):
-                        // Empty desk, open air / pointed at sky, or target withdrawn.
-                        // Smoothly and promptly ramp to 120.0cm [ROI BAN]
-                        m_raw_distance_cm = 120.0f;
-                        m_distance_cm = (0.40f * 120.0f) + (0.60f * m_distance_cm);
+                        m_tof_next_retry_ms = now + 5000;
+                        Serial.println(F("[VL53L0X] Backoff Recovery: Still offline, next retry in 5s."));
                     }
                 } else {
-                    // Valid measurement in millimeters (35mm to 1200mm)
-                    m_consecutive_tof_timeouts = 0;
-                    m_consecutive_8190 = 0;
-                    m_consecutive_close = 0;
-                    m_raw_distance_cm = dist_mm / 10.0f;
-                    // Responsive filter: 60% new value, 40% history
-                    m_distance_cm = (0.60f * m_raw_distance_cm) + (0.40f * m_distance_cm);
-                }
+                    // Non-blocking check of RESULT_INTERRUPT_STATUS (0x13): takes ~0.2ms on I2C, never stalls loop/OLED!
+                    uint8_t int_status = m_tof.readReg(0x13);
+                    if ((int_status & 0x07) == 0) {
+                        // Frame still integrating (~40ms); only treat as stall if silent > 220ms
+                        if (now - m_last_tof_ready_ms >= 220) {
+                            m_last_tof_ready_ms = now;
+                            m_consecutive_tof_timeouts++;
+                            if (m_consecutive_tof_timeouts == 2) {
+                                // Stage 1 Recovery (~0.44s): Clear stuck interrupt flag (0x0B) & restart back-to-back continuous
+                                m_tof.writeReg(0x0B, 0x01);
+                                m_tof.stopContinuous();
+                                delay(5);
+                                m_tof.startContinuous(0);
+                                Serial.println(F("[VL53L0X] Recovery Stage 1: Cleared interrupt & restarted 25Hz continuous mode."));
+                            } else if (m_consecutive_tof_timeouts >= 4) {
+                                // Stage 2 Recovery (~0.88s): Full re-init with 500ms calibration timeout
+                                if (recoverTofStage2()) {
+                                    m_last_tof_ready_ms = now;
+                                    Serial.println(F("[VL53L0X] Recovery Stage 2: Full re-init SUCCESS!"));
+                                } else {
+                                    m_tof_next_retry_ms = now + 5000;
+                                    if (m_distance_cm < 25.0f) {
+                                        m_distance_cm = 60.0f;
+                                        m_raw_distance_cm = 60.0f;
+                                    }
+                                    Serial.println(F("[VL53L0X] Recovery Stage 2: Re-init failed -> 5s I2C backoff (OLED protected)."));
+                                }
+                                m_consecutive_tof_timeouts = 0;
+                            }
+                        }
+                    } else {
+                        // Fresh laser frame is READY -> burst-read 12 bytes from RESULT_RANGE_STATUS (0x14..0x1F)
+                        // Gives hardware DeviceRangeStatus (buf[0]), AmbientRate (buf[6..7]), SignalRate (buf[8..9]), RangeMM (buf[10..11])
+                        uint8_t raw_buf[12] = {0};
+                        m_tof.readMulti(0x14, raw_buf, 12);
+                        bool i2c_ok = (m_tof.last_status == 0);
+                        m_tof.writeReg(0x0B, 0x01); // Clear interrupt immediately so next 50ms frame starts cleanly
+                        m_last_tof_ready_ms = now;
+                        m_consecutive_tof_timeouts = 0;
 
-                if (now - m_last_tof_debug_ms >= 300) {
-                    m_last_tof_debug_ms = now;
-                    Serial.printf("[TOF_DEBUG] raw_mm=%u, s_8190=%u, cm=%.1f\n", dist_mm, m_consecutive_8190, m_distance_cm);
+                        if (i2c_ok) {
+                            uint8_t range_status = (raw_buf[0] & 0x78) >> 3;
+                            uint16_t amb_raw = ((uint16_t)raw_buf[6] << 8) | raw_buf[7];
+                            uint16_t sig_raw = ((uint16_t)raw_buf[8] << 8) | raw_buf[9];
+                            uint16_t dist_mm = ((uint16_t)raw_buf[10] << 8) | raw_buf[11];
+
+                            // VL53L0X hardware DeviceRangeStatusInternal:
+                            //   11 = Range Valid (ONLY true coherent measurement!)
+                            //   8, 10 = Min Range Fail (object touching / <3cm)
+                            //   4 = Signal Fail, 6/9 = Phase Fail, 1..3 = Hardware/Sigma Fail
+                            bool hw_valid = (range_status == 11);
+                            bool hw_min_range = (range_status == 8 || range_status == 10);
+
+                            if (dist_mm == 65535) {
+                                // Stray I2C spike -> ignore cleanly
+                            } else if ((hw_valid && (dist_mm == 0 || dist_mm < 35)) || (hw_min_range && dist_mm < 50)) {
+                                // Debounce close touch (2 frames @ 20Hz = ~100ms instant touch, zero stray 1.0cm spikes)
+                                m_consecutive_8190 = 0;
+                                m_consecutive_valid = 0;
+                                if (m_consecutive_close < 255) m_consecutive_close++;
+                                if (m_consecutive_close >= 2) {
+                                    m_raw_distance_cm = 1.0f;
+                                    m_distance_cm = 1.0f;
+                                    m_tof_med[0] = m_tof_med[1] = m_tof_med[2] = 1.0f;
+                                    m_tof_med_filled = true;
+                                }
+                            } else if (!hw_valid || dist_mm >= 1250) {
+                                // Hardware-rejected frame (Phase/Signal/Sigma fail) OR out-of-range (>1.25m)
+                                m_consecutive_close = 0;
+                                m_consecutive_valid = 0;
+                                if (m_consecutive_8190 < 255) m_consecutive_8190++;
+
+                                // Fast ~0.40s hold (8 frames @ 20Hz): absorbs brief dropouts while reacting promptly (<0.5s) on real departure!
+                                if (m_consecutive_8190 < 8) {
+                                    // Hold previous valid distance cleanly
+                                } else {
+                                    // Sustained empty desk (>= 0.40s): promptly ramp to 120.0cm [ROI BAN]
+                                    m_raw_distance_cm = 120.0f;
+                                    m_distance_cm = (0.45f * 120.0f) + (0.55f * m_distance_cm);
+                                }
+                            } else {
+                                // Hardware-verified valid range (status == 11, 35mm..1249mm)
+                                m_consecutive_close = 0;
+                                if (m_consecutive_valid < 255) m_consecutive_valid++;
+                                float sample_cm = dist_mm / 10.0f;
+
+                                // Anti-phantom re-acquire gate: when recovering from sustained empty-desk dropout (m_consecutive_8190 >= 8),
+                                // require 2 consecutive hardware-valid frames (~100ms) so 1 stray photon can NEVER cause a jump!
+                                if (m_consecutive_8190 >= 8 && m_consecutive_valid < 2) {
+                                    m_raw_distance_cm = sample_cm;
+                                    m_tof_med[0] = m_tof_med[1] = m_tof_med[2] = sample_cm;
+                                    m_tof_med_idx = 0;
+                                    m_tof_med_filled = true;
+                                } else {
+                                    bool fresh_reacquire = (m_consecutive_8190 >= 8);
+                                    m_consecutive_8190 = 0;
+                                    m_raw_distance_cm = sample_cm;
+
+                                    if (fresh_reacquire) {
+                                        // Instant snap to verified target (no sluggish crawl down from 120cm!)
+                                        m_tof_med[0] = m_tof_med[1] = m_tof_med[2] = sample_cm;
+                                        m_tof_med_idx = 0;
+                                        m_tof_med_filled = true;
+                                        m_distance_cm = sample_cm;
+                                    } else {
+                                        m_tof_med[m_tof_med_idx] = sample_cm;
+                                        m_tof_med_idx = (m_tof_med_idx + 1) % 3;
+                                        float filtered_cm = sample_cm;
+                                        if (m_tof_med_filled) {
+                                            float a = m_tof_med[0], b = m_tof_med[1], c = m_tof_med[2];
+                                            if ((a <= b && b <= c) || (c <= b && b <= a)) filtered_cm = b;
+                                            else if ((b <= a && a <= c) || (c <= a && a <= b)) filtered_cm = a;
+                                            else filtered_cm = c;
+                                        } else if (m_tof_med_idx == 0) {
+                                            m_tof_med_filled = true;
+                                        }
+                                        // Snappy 75/25 blend -> converges in 1-2 frames (50-100ms!)
+                                        m_distance_cm = (0.75f * filtered_cm) + (0.25f * m_distance_cm);
+                                    }
+                                }
+                            }
+
+                            if (now - m_last_tof_debug_ms >= 300) {
+                                m_last_tof_debug_ms = now;
+                                Serial.printf("[TOF_DEBUG] raw_mm=%u, st=%u, sig=%.2f, amb=%.2f, s_8190=%u, cm=%.1f\n",
+                                              dist_mm, range_status, sig_raw / 128.0f, amb_raw / 128.0f,
+                                              m_consecutive_8190, m_distance_cm);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -224,16 +305,20 @@ public:
             } else {
                 // User is currently PRESENT. Evaluate maintenance vs departure:
                 if (tof_empty_desk) {
-                    // USER HAS LEFT THE DESK (>85cm / >120cm).
-                    // Any PIR motion now is background room motion (walking away, roommate, etc.)
-                    // and MUST NOT refresh desk presence!
+                    // ToF reads empty (>85cm). Protect study timer from false 4s resets while PIR still sees active user motion!
+                    //  - If PIR is quiet (>=5s no motion): confirm real departure in 5 seconds.
+                    //  - If PIR is actively moving: hold study session up to 25 seconds (protects against leaning back / ToF dropout).
                     if (m_empty_desk_start_ms == 0) {
                         m_empty_desk_start_ms = now;
-                    } else if (now - m_empty_desk_start_ms >= 4000) {
-                        // Sustained empty desk for 4 seconds -> Fast departure!
-                        m_presence = false;
-                        m_empty_desk_start_ms = 0;
-                        Serial.println(F("[PRESENCE] FAST DEPARTURE: Desk empty (>85cm) for 4s despite room motion."));
+                    } else {
+                        bool pir_quiet = (!m_motion_detected && (now - m_last_motion_ms >= 5000));
+                        unsigned long empty_timeout_ms = pir_quiet ? 5000UL : 25000UL;
+                        if (now - m_empty_desk_start_ms >= empty_timeout_ms) {
+                            m_presence = false;
+                            m_empty_desk_start_ms = 0;
+                            Serial.printf("[PRESENCE] DEPARTURE: Desk empty (>85cm) for %lus (pir_quiet=%d).\n",
+                                          empty_timeout_ms / 1000UL, pir_quiet ? 1 : 0);
+                        }
                     }
                 } else {
                     // User is at desk (ToF <= 85cm, or ToF offline)
@@ -337,6 +422,38 @@ public:
     const char* getTelemetryJson() const { return m_telemetry_json; }
 
 private:
+    // Helper: Clean Stage-2 VL53L0X recovery with proper 500ms calibration timeout
+    // (150ms timeout was too short for SPAD/VHV/Phase calibration at runtime on 100kHz I2C!)
+    bool recoverTofStage2() {
+        // Attempt 1: Clean stop + re-init without harsh 0xBF reset
+        m_tof.writeReg(0x0B, 0x01);
+        m_tof.stopContinuous();
+        delay(10);
+        m_tof.setTimeout(500);
+        if (m_tof.init()) {
+            m_tof.setTimeout(150);
+            m_tof.setSignalRateLimit(0.25f);
+            m_tof.setMeasurementTimingBudget(50000);
+            m_tof.startContinuous(0);
+            return true;
+        }
+        // Attempt 2: Soft-reset (0xBF) with proper 20ms boot settle + 500ms init timeout
+        m_tof.writeReg(0xBF, 0x00);
+        delay(10);
+        m_tof.writeReg(0xBF, 0x01);
+        delay(20);
+        m_tof.setTimeout(500);
+        if (m_tof.init()) {
+            m_tof.setTimeout(150);
+            m_tof.setSignalRateLimit(0.25f);
+            m_tof.setMeasurementTimingBudget(50000);
+            m_tof.startContinuous(0);
+            return true;
+        }
+        m_tof.setTimeout(150);
+        return false;
+    }
+
     TwoWire* m_wire;
     Adafruit_BME280 m_bme;
     VL53L0X m_tof;
@@ -357,7 +474,13 @@ private:
 
     uint8_t m_consecutive_8190;
     uint8_t m_consecutive_close;
+    uint8_t m_consecutive_valid;
     uint8_t m_consecutive_tof_timeouts;
+    float m_tof_med[3];
+    uint8_t m_tof_med_idx;
+    bool m_tof_med_filled;
+    unsigned long m_tof_next_retry_ms;
+    unsigned long m_last_tof_ready_ms;
     unsigned long m_empty_desk_start_ms;
     unsigned long m_session_start_ms;
     unsigned long m_last_motion_ms;

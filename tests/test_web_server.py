@@ -79,8 +79,8 @@ class TestLiveEmbeddedWebServer(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.assertIn("text/html", resp.headers.get("Content-Type", ""))
             content = resp.read().decode("utf-8")
-            self.assertIn("<title>Đèn Bàn Thông Minh AI</title>", content)
-            self.assertIn("SMART LAMP AI", content)
+            self.assertIn("<title>Đèn Bàn Thông Minh</title>", content)
+            self.assertIn("SMART LAMP", content)
 
     def test_api_data_schema(self):
         """Verify GET /api/data returns valid JSON with all required telemetry fields."""

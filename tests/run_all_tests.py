@@ -68,6 +68,7 @@ def main():
         ("test_lan_discovery",   "10. Đóng Gói Local Server & Nhận Diện Tự Động Trong Mạng LAN"),
         ("test_system_integration_guards", "11. Chống Xung Đột Chân GPIO, Bus I2C, Ngoại Vi & Nhiễu Chéo"),
         ("test_esp32_memory_budget",       "12. Ngân Sách Bộ Nhớ ESP32-S3 SuperMini (4MB Flash / 320KB RAM)"),
+        ("test_bug_regression_guards",     "13. Hồi Quy 9 Nhóm Lỗi Thực Tế & Khóa Logic Chuẩn (BUG-01..09)"),
     ]
 
     summaries = []

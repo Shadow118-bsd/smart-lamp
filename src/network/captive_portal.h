@@ -6,6 +6,7 @@
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
+#include <esp_wifi.h>
 
 /*
  * ======================================================================================
@@ -43,7 +44,7 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Cài Đặt Wi-Fi — Đèn Bàn AI</title>
+    <title>Cài Đặt Wi-Fi — Đèn Bàn Thông Minh</title>
     <style>
         :root { --bg: #0b0f19; --card: rgba(255,255,255,0.06); --border: rgba(255,255,255,0.12); --primary: #38bdf8; --text: #f8fafc; --muted: #94a3b8; --success: #34d399; --danger: #f87171; }
         * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
@@ -71,7 +72,6 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
 </head>
 <body>
     <div class="box">
-        <div class="logo">💡</div>
         <h1>CÀI ĐẶT WI-FI CHO ĐÈN</h1>
         <div class="sub">Kết nối đèn vào mạng Wi-Fi gia đình</div>
         <div id="status-msg" class="msg"></div>
@@ -79,8 +79,8 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
             <div style="font-size:12px; color:#94a3b8; margin-bottom:4px;">Địa chỉ điều khiển khi chuyển về Wi-Fi nhà:</div>
             <div class="lan-url" id="lan-mdns">http://smartlamp.local</div>
             <div class="lan-url" id="lan-ip">http://192.168.1.x</div>
-            <button type="button" class="btn btn-scan" onclick="copyLanIp()">📋 Sao chép địa chỉ IP đèn</button>
-            <button type="button" class="btn btn-go" onclick="goDashboard()">🎛️ MỞ ĐIỀU KHIỂN ĐÈN NGAY</button>
+            <button type="button" class="btn btn-scan" onclick="copyLanIp()">Sao chép địa chỉ IP đèn</button>
+            <button type="button" class="btn btn-go" onclick="goDashboard()">MỞ ĐIỀU KHIỂN ĐÈN NGAY</button>
             <div id="redir-note" style="font-size:11px; color:#94a3b8; margin-top:8px;">Tự chuyển sang giao diện điều khiển sau 3s...</div>
         </div>
 
@@ -90,7 +90,7 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
                 <select id="ssid-select" onchange="onSsidSelected(this.value)">
                     <option value="">-- Đang quét mạng... --</option>
                 </select>
-                <button type="button" class="btn btn-scan" onclick="scanWifi()">🔄 Quét lại mạng Wi-Fi</button>
+                <button type="button" class="btn btn-scan" onclick="scanWifi()">Quét lại mạng Wi-Fi</button>
             </div>
 
             <div class="group" id="custom-ssid-group" style="display:none;">
@@ -104,11 +104,11 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
             </div>
 
             <button type="submit" id="submit-btn" class="btn btn-primary">LƯU &amp; KẾT NỐI ĐÈN</button>
-            <a href="/" style="display:block; text-align:center; text-decoration:none; margin-top:10px; padding:10px; border-radius:12px; background:rgba(255,255,255,0.06); border:1px solid var(--border); color:#e2e8f0; font-size:13px; font-weight:600;">🎛️ Bỏ qua → Điều khiển đèn ngay</a>
+            <a href="/" style="display:block; text-align:center; text-decoration:none; margin-top:10px; padding:10px; border-radius:12px; background:rgba(255,255,255,0.06); border:1px solid var(--border); color:#e2e8f0; font-size:13px; font-weight:600;">Bỏ qua — Điều khiển đèn ngay</a>
         </form>
 
         <div class="tip">
-            📌 <strong>Lưu ý:</strong> Đèn sử dụng băng tần <strong>2.4GHz</strong>. Sau khi bấm lưu, đèn sẽ khởi động lại và kết nối vào mạng Wi-Fi của bạn.
+            <strong>Lưu ý:</strong> Đèn sử dụng băng tần <strong>2.4GHz</strong>. Sau khi bấm lưu, đèn sẽ xác thực và kết nối vào mạng Wi-Fi của bạn.
         </div>
     </div>
 
@@ -139,12 +139,12 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
                 list.forEach(w => {
                     const opt = document.createElement('option');
                     opt.value = w.ssid;
-                    opt.innerText = `${w.ssid} (${w.rssi} dBm)${w.secure ? ' 🔒' : ''}`;
+                    opt.innerText = `${w.ssid} (${w.rssi} dBm)${w.secure ? ' [WPA]' : ''}`;
                     sel.appendChild(opt);
                 });
                 const optOther = document.createElement('option');
                 optOther.value = "__OTHER__";
-                optOther.innerText = "➕ Nhập tên mạng khác...";
+                optOther.innerText = "+ Nhập tên mạng khác...";
                 sel.appendChild(optOther);
             } catch (e) {
                 sel.innerHTML = '<option value="">Lỗi khi quét mạng (thử lại)</option>';
@@ -173,7 +173,7 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
         function copyLanIp() {
             const url = g_verified_ip ? `http://${g_verified_ip}` : "http://smartlamp.local";
             if (navigator.clipboard) {
-                navigator.clipboard.writeText(url).then(() => showMsg("📋 Đã sao chép: " + url, false));
+                navigator.clipboard.writeText(url).then(() => showMsg("Đã sao chép: " + url, false));
             } else {
                 prompt("Sao chép địa chỉ này để mở khi chuyển về Wi-Fi nhà:", url);
             }
@@ -200,7 +200,7 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
 
         async function pollWifiStatus(ssid, attempt, netErrs) {
             if (attempt > 22) {
-                showMsg("❌ Hết thời gian kiểm tra kết nối! Vui lòng kiểm tra lại mật khẩu và thử lại.", true);
+                showMsg("Hết thời gian kiểm tra kết nối! Vui lòng kiểm tra lại mật khẩu và thử lại.", true);
                 resetBtn();
                 return;
             }
@@ -208,25 +208,25 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
                 const res = await fetch('/api/wifi/status');
                 const d = await res.json();
                 if (d.state === "SUCCESS") {
-                    showMsg(`✅ Đã kết nối "${d.ssid || ssid}" thành công! Đang chuyển sang bảng điều khiển đèn...`, false);
-                    document.getElementById('submit-btn').innerText = "✅ ĐÃ KẾT NỐI THÀNH CÔNG";
+                    showMsg(`Đã kết nối "${d.ssid || ssid}" thành công! Đang chuyển sang bảng điều khiển đèn...`, false);
+                    document.getElementById('submit-btn').innerText = "ĐÃ KẾT NỐI THÀNH CÔNG";
                     startDashboardRedirect(d.ip);
                     return;
                 }
                 if (d.state === "FAILED") {
-                    showMsg("❌ " + (d.message || "Sai mật khẩu hoặc không thể kết nối Wi-Fi!"), true);
+                    showMsg(d.message || "Sai mật khẩu hoặc không thể kết nối Wi-Fi!", true);
                     resetBtn();
                     return;
                 }
                 const sec = d.elapsed_s !== undefined ? d.elapsed_s : attempt;
-                showMsg(`⏳ Đang xác thực & kết nối "${ssid}"... (${sec}s / 15s)`, false);
+                showMsg(`Đang xác thực & kết nối "${ssid}"... (${sec}s / 15s)`, false);
                 setTimeout(() => pollWifiStatus(ssid, attempt + 1, 0), 1000);
             } catch (err) {
                 if (netErrs < 6) {
-                    showMsg(`⏳ Đèn đang thử kết nối "${ssid}"... (${attempt}s)`, false);
+                    showMsg(`Đèn đang thử kết nối "${ssid}"... (${attempt}s)`, false);
                     setTimeout(() => pollWifiStatus(ssid, attempt + 1, netErrs + 1), 1000);
                 } else {
-                    showMsg("⚠️ Mất kết nối tạm thời khi đèn đổi kênh Wi-Fi. Hãy nhìn góc trên OLED: hiện 'WF' là thành công, hiện '--' là sai mật khẩu (kết nối lại SmartLamp-AI để nhập lại).", true);
+                    showMsg("Mất kết nối tạm thời khi đèn đổi kênh Wi-Fi. Hãy nhìn góc trên OLED: hiện 'W' là thành công, hiện '!' là sai mật khẩu (kết nối lại SmartLamp-AI để nhập lại).", true);
                     resetBtn();
                 }
             }
@@ -246,14 +246,14 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
                 return;
             }
             if (pass.length > 0 && pass.length < 8) {
-                showMsg("❌ Mật khẩu Wi-Fi WPA phải có ít nhất 8 ký tự!", true);
+                showMsg("Mật khẩu Wi-Fi WPA phải có ít nhất 8 ký tự!", true);
                 return;
             }
 
             const btn = document.getElementById('submit-btn');
             btn.disabled = true;
             btn.innerText = "Đang kiểm tra kết nối...";
-            showMsg(`⏳ Đang gửi thông tin & kiểm tra mật khẩu cho "${ssid}"...`, false);
+            showMsg(`Đang gửi thông tin & kiểm tra mật khẩu cho "${ssid}"...`, false);
 
             try {
                 const res = await fetch(`/api/wifi/save?ssid=${encodeURIComponent(ssid)}&pass=${encodeURIComponent(pass)}`);
@@ -261,11 +261,11 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
                 if (d.status === "CONNECTING" || d.status === "OK") {
                     setTimeout(() => pollWifiStatus(ssid, 1, 0), 1000);
                 } else {
-                    showMsg("❌ " + (d.message || "Không thể bắt đầu kết nối"), true);
+                    showMsg(d.message || "Không thể bắt đầu kết nối", true);
                     resetBtn();
                 }
             } catch(err) {
-                showMsg("❌ Không thể gửi yêu cầu tới đèn. Kiểm tra kết nối tới SmartLamp-AI và thử lại!", true);
+                showMsg("Không thể gửi yêu cầu tới đèn. Kiểm tra kết nối tới SmartLamp-AI và thử lại!", true);
                 resetBtn();
             }
         }
@@ -306,22 +306,65 @@ inline void clear_stored_wifi() {
     Serial.println(F("[WIFI_NVS] Cleared stored Wi-Fi credentials!"));
 }
 
+// Verified Home Wi-Fi Snapshot (defined in main.cpp)
+extern bool g_home_wifi_ok;
+extern IPAddress g_home_wifi_ip;
+extern String g_home_wifi_ssid;
+
+inline void capture_home_wifi_snapshot() {
+    if (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
+        g_home_wifi_ok = true;
+        g_home_wifi_ip = WiFi.localIP();
+        g_home_wifi_ssid = WiFi.SSID();
+    }
+}
+
+inline bool has_verified_home_wifi() {
+    return (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) || g_home_wifi_ok;
+}
+
+inline String get_home_wifi_ssid() {
+    if (WiFi.status() == WL_CONNECTED && WiFi.SSID().length() > 0) return WiFi.SSID();
+    return g_home_wifi_ssid;
+}
+
+inline String get_home_wifi_ip() {
+    if (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
+        return WiFi.localIP().toString();
+    }
+    return (g_home_wifi_ip != IPAddress(0, 0, 0, 0)) ? g_home_wifi_ip.toString() : "";
+}
+
 // -------------------------------------------------------------
 // DNS Server & Clean SoftAP DHCP Provisioning
 // -------------------------------------------------------------
 inline void ensure_clean_softap_dhcp() {
-    // Pause active STA link & UDP chatter so ESP32-S3 radio locks cleanly onto AP Channel 1
-    // and DHCP server immediately leases 192.168.4.x to phones scanning the Wi-Fi QR code.
-    IPAddress apIp(192, 168, 4, 1);
-    IPAddress apMask(255, 255, 255, 0);
-    WiFi.disconnect(false);
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.setTxPower(WIFI_POWER_8_5dBm);
-    WiFi.softAPConfig(apIp, apIp, apMask);
-    WiFi.softAP("SmartLamp-AI", "12345678", 1, 0, 4);
+    // Snapshot verified Home Wi-Fi state so Captive Portal routes cleanly to / or /wifi.
+    capture_home_wifi_snapshot();
+
+    // CRITICAL ESP32-S3 (arduino-esp32 v2.0.17) DISCOVERY:
+    // Switching WIFI_AP_STA -> WIFI_AP at runtime kills the SoftAP RF beacon completely!
+    // SoftAP 'SmartLamp-AI' is ALREADY started cleanly on a quiet rail in setup() (~86% RSSI)
+    // with DHCPS active. Only re-initialize AP if it is actually offline!
+    WiFi.persistent(false);
+    if ((WiFi.getMode() & WIFI_MODE_AP) == 0 || WiFi.softAPIP() == IPAddress(0, 0, 0, 0)) {
+        IPAddress apIp(192, 168, 4, 1);
+        IPAddress apMask(255, 255, 255, 0);
+        WiFi.mode(WIFI_AP_STA);
+        delay(80);
+        WiFi.softAPConfig(apIp, apIp, apMask);
+        WiFi.softAP("SmartLamp-AI", "12345678", 1, 0, 4);
+        delay(150);
+        WiFi.setTxPower(WIFI_POWER_8_5dBm);
+    }
+    esp_wifi_set_ps(WIFI_PS_NONE);
     WiFi.setSleep(false);
-    Serial.printf("[CAPTIVE_PORTAL] Clean SoftAP DHCP READY: SSID='SmartLamp-AI', IP=%s (Ch 1)\n",
-                  WiFi.softAPIP().toString().c_str());
+    Serial.printf("[CAPTIVE_PORTAL] SoftAP DHCP READY (non-disruptive): mode=%d, SSID='%s', IP=%s (Ch %d, TxPwr=%d, HomeWiFi=%s)\n",
+                  (int)WiFi.getMode(),
+                  WiFi.softAPSSID().c_str(),
+                  WiFi.softAPIP().toString().c_str(), WiFi.channel(),
+                  (int)WiFi.getTxPower(),
+                  g_home_wifi_ok ? "YES" : "NO");
 }
 
 inline void start_captive_portal_dns(IPAddress apIp = IPAddress(192, 168, 4, 1)) {
@@ -341,6 +384,10 @@ inline void stop_captive_portal_dns() {
     }
 }
 
+inline bool is_captive_portal_dns_active() {
+    return s_dns_active;
+}
+
 inline void process_captive_portal_dns() {
     if (s_dns_active) {
         s_dns_server.processNextRequest();
@@ -355,11 +402,24 @@ inline void handle_captive_portal_page(WebServer* server) {
 }
 
 inline void handle_captive_portal_redirect(WebServer* server) {
-    server->sendHeader("Location", "http://192.168.4.1/wifi", true);
+    // Universal 1-QR Smart Auto-Routing:
+    // - If lamp ALREADY has verified Home Wi-Fi -> jump straight to Lamp Control & Live Sensors (/)
+    // - If lamp does NOT have Home Wi-Fi yet -> open Wi-Fi Provisioning page (/wifi)
+    if (has_verified_home_wifi()) {
+        server->sendHeader("Location", "http://192.168.4.1/", true);
+    } else {
+        server->sendHeader("Location", "http://192.168.4.1/wifi", true);
+    }
     server->send(302, "text/plain", "");
 }
 
 inline void handle_api_wifi_scan(WebServer* server) {
+    // Enable STA interface on-demand if QR mode isolated radio into pure WIFI_AP
+    if (WiFi.getMode() == WIFI_AP) {
+        WiFi.mode(WIFI_AP_STA);
+        WiFi.setTxPower(WIFI_POWER_8_5dBm);
+        esp_wifi_set_ps(WIFI_PS_NONE);
+    }
     // Non-blocking async scan prevents 1.5-3s loop()/OLED freeze and sudden RF rail droop
     int n = WiFi.scanComplete();
     if (n == WIFI_SCAN_FAILED) {
@@ -509,9 +569,14 @@ inline bool update_wifi_reconnect_state() {
         WiFi.disconnect();
     }
 
-    // Step 2: Trigger WiFi.begin once at 260ms
+    // Step 2: Ensure STA interface is enabled & trigger WiFi.begin once at 260ms
     if (elapsed > 260 && !s_begin_called) {
         s_begin_called = true;
+        if (WiFi.getMode() == WIFI_AP) {
+            WiFi.mode(WIFI_AP_STA);
+            WiFi.setTxPower(WIFI_POWER_8_5dBm);
+            esp_wifi_set_ps(WIFI_PS_NONE);
+        }
         Serial.printf("[CAPTIVE_PORTAL] Verifying credentials for '%s'...\n", s_target_ssid.c_str());
         WiFi.begin(s_target_ssid.c_str(), s_target_pass.c_str());
     }
@@ -520,6 +585,7 @@ inline bool update_wifi_reconnect_state() {
     if (s_begin_called && st == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
         // VERIFIED! Only NOW commit credentials to NVS Flash & restart mDNS on new LAN
         store_wifi_credentials(s_target_ssid, s_target_pass);
+        capture_home_wifi_snapshot();
         s_prov_ip = WiFi.localIP().toString();
         s_prov_state = WIFI_PROV_SUCCESS;
         s_prov_msg = "Kết nối Wi-Fi thành công!";

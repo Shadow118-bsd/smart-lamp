@@ -55,10 +55,13 @@ volatile int32_t g_mic_s0 = 0;
 volatile int32_t g_mic_s1 = 0;
 volatile int32_t g_mic_max_raw = 0;
 
-// Wi-Fi Config
+// Wi-Fi Config & Verified Home Wi-Fi Snapshot (preserved while SoftAP is isolated on Ch 1 for QR scanning)
 const char* WIFI_SSID = "Nemo";
 const char* WIFI_PASS = "Nemo@271105";
 const IPAddress BROADCAST_IP(255, 255, 255, 255);
+bool g_home_wifi_ok = false;
+IPAddress g_home_wifi_ip(0, 0, 0, 0);
+String g_home_wifi_ssid = "";
 
 WiFiUDP udp;
 WiFiUDP udp_audio;
@@ -136,13 +139,18 @@ void handle_serial_char(char c) {
                 init_oled_display();
                 Serial.println(F("[OLED] Re-initialized SSD1306 via command."));
             } else if (cmd == "SHOW_QR" || cmd == "[SHOW_QR]") {
+                // Only set QR flag here; loop()'s single transition handler runs ensure_clean_softap_dhcp() ONCE
                 lighting.setQrScreenActive(true);
-                ensure_clean_softap_dhcp();
-                start_captive_portal_dns();
                 Serial.println(F("[OLED] Wi-Fi QR Screen OPENED via Serial."));
             } else if (cmd == "HIDE_QR" || cmd == "[HIDE_QR]") {
                 lighting.setQrScreenActive(false);
                 Serial.println(F("[OLED] Wi-Fi QR Screen CLOSED via Serial."));
+            } else if (cmd == "WIFI_INFO") {
+                Serial.printf("[WIFI_INFO] mode=%d, ap_ssid='%s', ap_ip=%s, ap_sta=%u, ch=%d, txpwr=%d, sta_stat=%d, sta_ip=%s, rssi=%d, rst=%d\n",
+                              (int)WiFi.getMode(), WiFi.softAPSSID().c_str(), WiFi.softAPIP().toString().c_str(),
+                              WiFi.softAPgetStationNum(), WiFi.channel(), (int)WiFi.getTxPower(),
+                              (int)WiFi.status(), WiFi.localIP().toString().c_str(), WiFi.RSSI(),
+                              (int)esp_reset_reason());
             } else if (cmd == "[CAPTURE_OLED]" || cmd == "DUMP_OLED" || cmd == "CAPTURE_OLED") {
                 uint8_t* buf = display.getBuffer();
                 if (buf) {
@@ -170,7 +178,8 @@ void setup() {
     setCpuFrequencyMhz(160); // 160MHz eliminates overheating, cuts power ~40% while preserving full APB/I2S/PWM clock accuracy
     Serial.setRxBufferSize(16384); // Expand USB-CDC RX buffer to 16KB to prevent ANY byte loss
     Serial.begin(115200);
-    delay(1000);
+    // Brief Power-On Stabilization before energizing I2C & OLED welcome screen
+    delay(400);
 
     Serial.println("\n========================================================");
     Serial.println("  💡 SMART DESK LAMP — CLEAN ARCHITECTURE BOOTING ");
@@ -201,14 +210,17 @@ void setup() {
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, I2C_CLOCK_SPEED);
     Wire.setTimeOut(I2C_TIMEOUT_MS);
 
-    // 3. 🔒 INITIALIZE LOCKED SENSORS SUBSYSTEM FIRST (BME280 + VL53L0X + PIR)
-    // Initializing sensors on virgin 100kHz bus ensures VL53L0X boots with zero bus contention
-    sensors.begin(&Wire);
-
-    // 4. Initialize SSD1306 OLED (0x3C / 0x3D)
+    // 3. Wake SSD1306 OLED early and HOLD Welcome Screen while peripherals & power rails stabilize
     init_oled_display();
+    show_boot_voice_screen(); // Display "SMART DESK LAMP / CHAO BAN!" immediately (no 3s black screen)
 
-    // 5. Initialize MAX98357A I2S Audio Amplifier (GPIO 10=BCLK, 11=LRC, 12=DIN)
+    // 4. Initialize Lighting & Rotary Subsystem (keeps LED strip cleanly OFF at 0% during boot)
+    lighting.begin(play_tone, []() {
+        power.calibrateFull();
+    });
+
+    // 5. Initialize MAX98357A Speaker & play boot chime/voice FIRST while Welcome Screen stays up
+    //    (Speaker amp finishes & auto-shuts down BEFORE Wi-Fi RF calibration starts -> clean 3.3V rail!)
     init_i2s_speaker();
     play_startup_chime(); // Startup chime
     delay(150);
@@ -216,24 +228,34 @@ void setup() {
 
     // 6. Initialize INMP441 I2S Microphone (WS=GPIO 4, SCK=GPIO 5, SD=GPIO 6 on I2S_NUM_0)
     init_i2s_microphone();
-    // Pin mic task to Core 1 (same core as setup/I2S driver) with Priority 1 + cooperative yielding
-    xTaskCreatePinnedToCore(mic_stream_task, "mic_stream", 4096, NULL, 1, NULL, 1);
 
-    // 7. Initialize Lighting & Rotary Subsystem (Module 3)
-    lighting.begin(play_tone, []() {
-        power.calibrateFull();
+    // 7. Quiet Rail Settling + Re-anchor Welcome Screen cleanly after speaker auto-shutdown
+    delay(250);
+    show_boot_voice_screen(); // Re-applies enforce_hardware_shield() cleanly
+
+    // 8. Initialize Wi-Fi (AP+STA) & Web Server ON A 100% QUIET POWER RAIL (prevents corrupted RF calibration!)
+    Serial.printf("[BOOT] Reset Reason: %d\n", (int)esp_reset_reason());
+    WiFi.persistent(false); // Prevent SPI Flash writes / CPU1 Interrupt WDT panics on AP/STA switches
+    WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+        if (event == ARDUINO_EVENT_WIFI_AP_START) {
+            Serial.printf("[SOFTAP] AP STARTED: SSID='%s', IP=%s, Ch=%d\n",
+                          WiFi.softAPSSID().c_str(), WiFi.softAPIP().toString().c_str(), WiFi.channel());
+        } else if (event == ARDUINO_EVENT_WIFI_AP_STACONNECTED) {
+            Serial.printf("[SOFTAP] Client CONNECTED (stations=%u)\n", WiFi.softAPgetStationNum());
+        } else if (event == ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED) {
+            Serial.printf("[SOFTAP] DHCP IP ASSIGNED -> %s\n", IPAddress(info.wifi_ap_staipassigned.ip.addr).toString().c_str());
+        } else if (event == ARDUINO_EVENT_WIFI_AP_STADISCONNECTED) {
+            Serial.printf("[SOFTAP] Client DISCONNECTED (stations=%u)\n", WiFi.softAPgetStationNum());
+        }
     });
-
-    // 8. Initialize Power Management Subsystem (Module 3: INA219 + Coulomb Counter)
-    power.begin(&Wire);
-
-    // 9. Connect Wi-Fi in dual Station + SoftAP mode (Enables direct phone connection without any router!)
     WiFi.mode(WIFI_AP_STA);
-    WiFi.setTxPower(WIFI_POWER_8_5dBm); // Cap RF TX power on ESP32-S3 SuperMini to prevent 3.3V rail droop & I2C/OLED EMI glitches
     WiFi.setAutoReconnect(false);       // Prevent 4-second 1.13s active-scan power spikes when saved router is out of range
     WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
-    WiFi.softAP("SmartLamp-AI", "12345678", 1, 0, 4); // Standalone Access Point at 192.168.4.1 (Ch 1, DHCP clean)
-    WiFi.setSleep(false); // Disable modem sleep to prevent latency
+    WiFi.softAP("SmartLamp-AI", "12345678", 1, 0, 4);
+    delay(150); // Let SoftAP RF settle cleanly before capping TX power
+    WiFi.setTxPower(WIFI_POWER_8_5dBm); // Cap RF TX power on ESP32-S3 SuperMini to prevent 3.3V rail droop & I2C/OLED EMI glitches
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    WiFi.setSleep(false); // Disable modem sleep to prevent DHCP timeouts & latency
 
     String active_ssid = WIFI_SSID;
     String active_pass = WIFI_PASS;
@@ -246,12 +268,28 @@ void setup() {
     Serial.printf("[WIFI] Connecting to '%s'... SoftAP 'SmartLamp-AI' Active at 192.168.4.1 (NVS Mode=%d, CCT=%dK)\n",
                   active_ssid.c_str(), lighting.getMode(), lighting.getCct());
 
-    // 10. Initialize Standalone Embedded Web Server (Port 80 + mDNS http://smartlamp.local)
     init_embedded_web_server();
-
-    // 11. Initialize Edge-First Offline Reflex Engine & Auto LAN Discovery
-    offline_reflex.begin();
     lan_discovery.begin();
+
+    // 9. 🔒 INITIALIZE SENSORS & INA219 ON QUIET, STABILIZED 100kHz I2C BUS
+    sensors.begin(&Wire);
+    power.begin(&Wire);
+
+    // 10. Hold Welcome Screen for ~1.8s while sensors warm up & converge to true live values (and Wi-Fi settles)
+    Serial.println("[BOOT] Holding welcome screen while sensors & Wi-Fi stabilize (~1.8s)...");
+    unsigned long warmup_start = millis();
+    while (millis() - warmup_start < 1800) {
+        sensors.update();
+        power.update();
+        handle_embedded_web_server_client();
+        delay(60);
+    }
+    // Final clean shield refresh right before handing off to live telemetry dashboard
+    enforce_hardware_shield();
+
+    // 11. Start Microphone Stream Task (Core 1, Priority 1 + 4ms cooperative yield) & Offline Reflex Engine
+    xTaskCreatePinnedToCore(mic_stream_task, "mic_stream", 4096, NULL, 1, NULL, 1);
+    offline_reflex.begin();
 }
 
 void loop() {
@@ -259,9 +297,7 @@ void loop() {
 
     // 🌐 Handle Standalone Embedded Web Server & Captive Portal DNS
     process_captive_portal_dns();
-    if (update_wifi_reconnect_state() && lighting.isQrScreenActive()) {
-        lighting.setQrScreenActive(false); // Auto-close QR screen after new Wi-Fi succeeds
-    }
+    update_wifi_reconnect_state(); // Keep QR screen open until user presses button once to return Home
     handle_embedded_web_server_client();
 
     // 🔒 Fast/Slow Sensor Polling & Hysteresis Filtering (Handled by locked module)
@@ -271,19 +307,26 @@ void loop() {
     static bool s_prev_qr_active = false;
     lighting.update();
     if (lighting.isQrScreenActive() && !s_prev_qr_active) {
-        // Only isolate SoftAP/DNS when Home Wi-Fi is NOT connected (otherwise keep Home Wi-Fi alive for http://smartlamp.local QR!)
-        if (WiFi.status() != WL_CONNECTED) {
-            ensure_clean_softap_dhcp();
-            start_captive_portal_dns();
-        }
+        // Universal 1-QR Flow:
+        // Snapshot Home Wi-Fi & switch to PURE WIFI_AP (Ch 1, HT20, PS_NONE) so phones get DHCP IP immediately!
+        ensure_clean_softap_dhcp();
+        start_captive_portal_dns();
     } else if (!lighting.isQrScreenActive() && s_prev_qr_active) {
-        // User exited QR screen without saving new Wi-Fi -> Resume stored STA Wi-Fi if disconnected
-        if (!is_wifi_reconnecting() && WiFi.status() != WL_CONNECTED) {
-            String saved_ssid = WIFI_SSID;
-            String saved_pass = WIFI_PASS;
-            load_stored_wifi(saved_ssid, saved_pass);
-            WiFi.begin(saved_ssid.c_str(), saved_pass.c_str());
-            Serial.printf("[CAPTIVE_PORTAL] Exited QR -> Resuming STA Wi-Fi '%s'...\n", saved_ssid.c_str());
+        // User exited QR screen via Single-Click -> Restore AP+STA & reconnect stored Home Wi-Fi cleanly
+        stop_captive_portal_dns();
+        if (!is_wifi_reconnecting()) {
+            if (WiFi.getMode() != WIFI_AP_STA) {
+                WiFi.mode(WIFI_AP_STA);
+                WiFi.setTxPower(WIFI_POWER_8_5dBm);
+                esp_wifi_set_ps(WIFI_PS_NONE);
+            }
+            if (WiFi.status() != WL_CONNECTED) {
+                String saved_ssid = WIFI_SSID;
+                String saved_pass = WIFI_PASS;
+                load_stored_wifi(saved_ssid, saved_pass);
+                WiFi.begin(saved_ssid.c_str(), saved_pass.c_str());
+                Serial.printf("[CAPTIVE_PORTAL] Exited QR -> Resuming STA Wi-Fi '%s'...\n", saved_ssid.c_str());
+            }
         }
     }
     s_prev_qr_active = lighting.isQrScreenActive();
@@ -309,6 +352,7 @@ void loop() {
             udp_speaker.stop();
             udp_speaker.begin(UDP_SPEAKER_PORT);
             g_udp_ready = true;
+            capture_home_wifi_snapshot();
             MDNS.end();
             if (MDNS.begin("smartlamp")) {
                 MDNS.addService("http", "tcp", 80);
@@ -396,8 +440,12 @@ void loop() {
     // 100ms when actively rotating knob / in menu (~10 FPS), 300ms in idle (frees I2C 100kHz bus headroom for VL53L0X)
     uint32_t oled_interval = (lighting.isMenuActive() || lighting.needDisplayRefresh()) ? 100 : 300;
     if (now - g_last_oled_ms >= oled_interval) {
+        bool user_triggered = lighting.needDisplayRefresh();
         g_last_oled_ms = now;
         lighting.clearDisplayRefresh();
+        if (user_triggered && g_oled_online) {
+            reengage_oled_charge_pump(); // Instant wake if OLED browned out before user pressed knob
+        }
         update_oled_display();
     }
 
@@ -420,4 +468,8 @@ void loop() {
         WiFiUDP* udp_target = pc_server_active ? &udp : nullptr;
         power.broadcastTelemetry(udp_target, g_server_ip, UDP_TELEMETRY_PORT);
     }
+
+    // Cooperative 2ms yield on Core 1: feeds IDLE1 Watchdog (eliminates TG0WDT_SYS_RST!),
+    // gives mic_stream_task clean scheduling headroom, and cuts idle CPU load & heat dramatically.
+    vTaskDelay(pdMS_TO_TICKS(2));
 }

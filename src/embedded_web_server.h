@@ -30,7 +30,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Đèn Bàn Thông Minh AI</title>
+    <title>Đèn Bàn Thông Minh</title>
     <style>
         :root {
             --bg: #0b0f19;
@@ -137,7 +137,9 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
             background: linear-gradient(135deg, #0284c7, #6366f1);
             border: 2px solid rgba(255, 255, 255, 0.2);
             color: white;
-            font-size: 26px;
+            font-size: 14px;
+            font-weight: 800;
+            letter-spacing: 1px;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -253,10 +255,10 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
     <div class="container">
         <!-- Header -->
         <div class="header">
-            <h1><span class="live-dot"></span> SMART LAMP AI</h1>
+            <h1><span class="live-dot"></span> SMART LAMP</h1>
             <div style="display:flex; align-items:center; gap:6px;">
-                <span class="badge" id="net-badge">LAN IOT</span>
-                <a href="/wifi" style="text-decoration:none; font-size:11px; padding:4px 9px; border-radius:20px; font-weight:700; background:rgba(255,255,255,0.08); color:#e2e8f0; border:1px solid rgba(255,255,255,0.14);">⚙️ Wi-Fi</a>
+                <span class="badge" id="net-badge">LAN</span>
+                <a href="/wifi" style="text-decoration:none; font-size:11px; padding:4px 9px; border-radius:20px; font-weight:700; background:rgba(255,255,255,0.08); color:#e2e8f0; border:1px solid rgba(255,255,255,0.14);">Cài đặt Wi-Fi</a>
             </div>
         </div>
 
@@ -269,11 +271,11 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
                 </div>
                 <div style="display:flex; gap:6px; align-items:center;">
                     <span id="lan-url-pill" style="font-family:monospace; font-size:11px; background:rgba(15,23,42,0.8); padding:5px 8px; border-radius:8px; color:var(--primary); border:1px solid var(--card-border);">http://smartlamp.local</span>
-                    <button class="action-btn" style="flex:0 0 auto; padding:5px 9px;" onclick="copyLampUrl()">📋 Copy</button>
+                    <button class="action-btn" style="flex:0 0 auto; padding:5px 9px;" onclick="copyLampUrl()">Sao chép</button>
                 </div>
             </div>
             <div style="font-size:10px; color:var(--text-muted); margin-top:6px;">
-                💡 Chuyển điện thoại sang cùng Wi-Fi nhà và mở <strong>http://smartlamp.local</strong> (hoặc IP ở trên) để điều khiển đèn bất kỳ lúc nào.
+                Chuyển điện thoại sang cùng Wi-Fi nhà và mở <strong>http://smartlamp.local</strong> (hoặc IP ở trên) để điều khiển đèn bất kỳ lúc nào.
             </div>
         </div>
 
@@ -308,14 +310,14 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
                 <input type="range" id="slider-cct" min="2700" max="6500" step="100" value="5000" oninput="onCctChange(this.value)">
             </div>
 
-            <div class="control-label" style="margin-top: 14px;">Chế Độ Chiếu Sáng Công Thái Học:</div>
+            <div class="control-label" style="margin-top: 14px;">Chế Độ Chiếu Sáng:</div>
             <div class="presets-grid">
-                <button class="preset-btn active" onclick="setPreset(0)">🎓 Học Tập</button>
-                <button class="preset-btn" onclick="setPreset(1)">📖 Đọc Sách</button>
-                <button class="preset-btn" onclick="setPreset(2)">💻 Máy Tính</button>
-                <button class="preset-btn" onclick="setPreset(3)">☕ Thư Giãn</button>
-                <button class="preset-btn" onclick="setPreset(4)">🌙 Ban Đêm</button>
-                <button class="preset-btn" onclick="setPreset(5)">🎛️ Thủ Công</button>
+                <button class="preset-btn active" onclick="setPreset(0)">Học Tập</button>
+                <button class="preset-btn" onclick="setPreset(1)">Đọc Sách</button>
+                <button class="preset-btn" onclick="setPreset(2)">Máy Tính</button>
+                <button class="preset-btn" onclick="setPreset(3)">Thư Giãn</button>
+                <button class="preset-btn" onclick="setPreset(4)">Ban Đêm</button>
+                <button class="preset-btn" onclick="setPreset(5)">Thủ Công</button>
             </div>
         </div>
 
@@ -368,21 +370,21 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
 
         <!-- Hardware Speaker & Audio Test -->
         <div class="card">
-            <div class="card-title">Kiểm Tra Ngoại Vi Mạch</div>
+            <div class="card-title">Kiểm Tra Âm Thanh</div>
             <div class="action-row">
-                <button class="action-btn" onclick="testSpeakerChime()">🔔 Phát Tiếng Bíp</button>
-                <button class="action-btn" onclick="testSpeakerVoice()">🗣️ Lời Chào AI</button>
+                <button class="action-btn" onclick="testSpeakerChime()">Phát Tiếng Bíp</button>
+                <button class="action-btn" onclick="testSpeakerVoice()">Phát Lời Chào</button>
             </div>
         </div>
 
-        <!-- Voice Assistant & Continuous Mic -->
+        <!-- Voice Control & Continuous Mic -->
         <div class="card" style="border-color: rgba(99, 102, 241, 0.35);">
             <div class="card-title">
-                <span>Trợ Lý Giọng Nói (Wake Word 24/7)</span>
+                <span>Điều Khiển Giọng Nói</span>
                 <span id="voice-mode-badge" style="font-size: 10px; color: var(--success); font-weight: 700;">ĐANG LẮNG NGHE</span>
             </div>
             <div class="voice-section">
-                <button class="voice-mic-btn listening" id="mic-btn" onclick="toggleVoiceContinuous()">🎙️</button>
+                <button class="voice-mic-btn listening" id="mic-btn" onclick="toggleVoiceContinuous()">MIC</button>
                 <div class="voice-transcript" id="voice-txt">Nói <strong>"Hey Shine"</strong> hoặc <strong>"Đèn ơi"</strong> để gọi...</div>
                 <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">
                     Thu âm liên tục • Kích hoạt ngay khi nhận từ khóa đánh thức
@@ -394,13 +396,13 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
         <div class="card" style="border-color: rgba(56, 189, 248, 0.35);">
             <div class="card-title">
                 <span>Chẩn Đoán Micro &amp; Bản Phổ Âm Thanh</span>
-                <span style="font-size: 11px; color: var(--primary); font-weight: 700;">DUAL VISUALIZER</span>
+                <span style="font-size: 11px; color: var(--primary); font-weight: 700;">VISUALIZER</span>
             </div>
 
             <!-- VU Meter & Voice Activity Detection -->
             <div class="vu-container">
                 <div class="vu-row">
-                    <span id="mic-vad-status"><span style="color: #94a3b8;">👂 Tiếng ồn môi trường / Chờ nói...</span></span>
+                    <span id="mic-vad-status"><span style="color: #94a3b8;">Tiếng ồn môi trường / Chờ nói...</span></span>
                     <span style="font-family: 'Consolas', monospace; font-size: 11px; color: var(--primary);" id="vis-mic-peak">0% (Peak: 0)</span>
                 </div>
                 <div class="vu-bar-bg">
@@ -461,7 +463,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
 
             <!-- Quick Speech Command Cheat Sheet -->
             <div style="background: rgba(15, 23, 42, 0.7); border: 1px solid #334155; border-radius: 12px; padding: 10px 12px; margin-bottom: 12px; font-size: 12px;">
-                <div style="color: #38bdf8; font-weight: 700; margin-bottom: 5px;">📢 CÁCH RA LỆNH CHO ĐÈN THÔNG MINH:</div>
+                <div style="color: #38bdf8; font-weight: 700; margin-bottom: 5px;">CÁCH RA LỆNH GIỌNG NÓI:</div>
                 <div style="display: flex; flex-direction: column; gap: 5px; color: #cbd5e1; line-height: 1.4;">
                     <div>
                         <strong style="color: #fbbf24;">1. Từ khóa đánh thức:</strong>
@@ -482,9 +484,8 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
 
             <!-- Transcripts List Container -->
             <div class="script-list" id="script-list">
-                <div style="color: #94a3b8; text-align: center; padding: 36px 12px; line-height: 1.6;">
-                    <div style="font-size: 26px; margin-bottom: 6px;">🎙️</div>
-                    <strong>Micro đang tự động lắng nghe!</strong><br>
+                <div style="color: #94a3b8; text-align: center; padding: 28px 12px; line-height: 1.6;">
+                    <strong>Micro đang tự động lắng nghe</strong><br>
                     Hãy nói gần máy tính hoặc điện thoại: <em>"Đèn ơi"</em> hoặc <em>"Bật đèn"</em>, hệ thống sẽ tự động cập nhật ngay lập tức.
                 </div>
             </div>
@@ -620,7 +621,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
                 if (d.wifi_connected && d.wifi_ip) {
                     g_lan_ip = d.wifi_ip;
                     document.getElementById('net-badge').innerText = 'WIFI LAN';
-                    document.getElementById('lan-ssid-txt').innerText = `✅ ${d.wifi_ssid || 'Wi-Fi Nhà'} (${d.wifi_ip})`;
+                    document.getElementById('lan-ssid-txt').innerText = `${d.wifi_ssid || 'Wi-Fi Nhà'} (${d.wifi_ip})`;
                     document.getElementById('lan-url-pill').innerText = `http://${d.wifi_ip}`;
                 } else {
                     g_lan_ip = "";
@@ -631,7 +632,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
 
                 // Battery / Power (INA219)
                 if (d.bat_pct !== undefined) {
-                    const srcTag = d.is_charging ? '⚡ Đang sạc' : (d.is_dc ? '🔌 Nguồn USB-C' : '🔋 Đang dùng pin');
+                    const srcTag = d.is_charging ? 'Đang sạc' : (d.is_dc ? 'Nguồn USB-C' : 'Đang dùng pin');
                     document.getElementById('bat-val').innerText = `${d.bat_pct}%`;
                     document.getElementById('bat-sub').innerText = `${srcTag} • ${d.bat_v.toFixed(2)}V • ${d.bat_ma.toFixed(0)}mA`;
                 }
@@ -882,9 +883,9 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
             const vadEl = document.getElementById('mic-vad-status');
             if (vadEl) {
                 if (isVoice) {
-                    vadEl.innerHTML = '<span style="color: #38bdf8; font-weight: 700; text-shadow: 0 0 8px rgba(56,189,248,0.7);">🎙️ ĐANG BẮT TIẾNG NÓI (VOICE ACTIVE)</span>';
+                    vadEl.innerHTML = '<span style="color: #38bdf8; font-weight: 700; text-shadow: 0 0 8px rgba(56,189,248,0.7);">ĐANG BẮT TIẾNG NÓI (VOICE ACTIVE)</span>';
                 } else {
-                    vadEl.innerHTML = '<span style="color: #94a3b8;">👂 Tiếng ồn môi trường / Chờ nói...</span>';
+                    vadEl.innerHTML = '<span style="color: #94a3b8;">Tiếng ồn môi trường / Chờ nói...</span>';
                 }
             }
         }
@@ -917,9 +918,8 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
             if (!list) return;
             if (g_transcripts.length === 0) {
                 list.innerHTML = `
-                    <div style="color: #94a3b8; text-align: center; padding: 36px 12px; line-height: 1.6;">
-                        <div style="font-size: 26px; margin-bottom: 6px;">🎙️</div>
-                        <strong>Micro đang tự động lắng nghe!</strong><br>
+                    <div style="color: #94a3b8; text-align: center; padding: 28px 12px; line-height: 1.6;">
+                        <strong>Micro đang tự động lắng nghe</strong><br>
                         Hãy nói gần máy tính hoặc điện thoại: <em>"Đèn ơi"</em> hoặc <em>"Bật đèn"</em>, hệ thống sẽ tự động cập nhật ngay lập tức.
                     </div>
                 `;
@@ -1007,28 +1007,28 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
                         // User said only "Hey Shine" / "Đèn ơi"
                         wakeWindowUntil = now + 6000;
                         document.getElementById('mic-btn').classList.add('wake-active');
-                        document.getElementById('voice-txt').innerHTML = `🟢 <strong>Đã nhận "${wakeInfo.wakeWord}"!</strong> Đang đợi lệnh (6s)...`;
+                        document.getElementById('voice-txt').innerHTML = `<strong>Đã nhận "${wakeInfo.wakeWord}"</strong> — Đang đợi lệnh (6s)...`;
                         testSpeakerChime();
-                        addTranscript(text, 'wake', `TỪ KHÓA: ${wakeInfo.wakeWord.toUpperCase()}`, '🟢 Kích hoạt phiên chờ lệnh trong 6 giây • Phát tiếng bíp xác nhận');
+                        addTranscript(text, 'wake', `TỪ KHÓA: ${wakeInfo.wakeWord.toUpperCase()}`, 'Kích hoạt phiên chờ lệnh trong 6 giây • Phát tiếng bíp xác nhận');
                     } else {
                         // User said "Hey Shine bật đèn..." in single shot
                         wakeWindowUntil = 0;
                         document.getElementById('mic-btn').classList.remove('wake-active');
-                        document.getElementById('voice-txt').innerHTML = `🎯 <em>"${text}"</em>`;
+                        document.getElementById('voice-txt').innerHTML = `<em>"${text}"</em>`;
                         const resDesc = executeVoiceCommand(wakeInfo.remainder);
-                        addTranscript(text, 'cmd', 'ĐÃ NHẬN LỆNH', `⚡ ${resDesc}`);
+                        addTranscript(text, 'cmd', 'ĐÃ NHẬN LỆNH', resDesc);
                     }
                 } else if (inWakeWindow) {
                     // Follow-up command within active wake window
                     wakeWindowUntil = 0;
                     document.getElementById('mic-btn').classList.remove('wake-active');
-                    document.getElementById('voice-txt').innerHTML = `🎯 <em>"${text}"</em>`;
+                    document.getElementById('voice-txt').innerHTML = `<em>"${text}"</em>`;
                     const resDesc = executeVoiceCommand(text);
-                    addTranscript(text, 'cmd', 'ĐÃ NHẬN LỆNH (WAKE WINDOW)', `⚡ ${resDesc}`);
+                    addTranscript(text, 'cmd', 'ĐÃ NHẬN LỆNH (WAKE WINDOW)', resDesc);
                 } else {
                     // Casual speech without wake word -> Ignore & log clearly
-                    document.getElementById('voice-txt').innerText = `💬 Bỏ qua: "${text}" (Cần gọi "Hey Shine" hoặc "Đèn ơi")`;
-                    addTranscript(text, 'ignore', 'BỎ QUA - KHÔNG CÓ TỪ KHÓA', '💬 Cuộc trò chuyện tự nhiên ngoài phòng • Giữ nguyên trạng thái đèn');
+                    document.getElementById('voice-txt').innerText = `Bỏ qua: "${text}" (Cần gọi "Hey Shine" hoặc "Đèn ơi")`;
+                    addTranscript(text, 'ignore', 'BỎ QUA - KHÔNG CÓ TỪ KHÓA', 'Cuộc trò chuyện ngoài phòng • Giữ nguyên trạng thái đèn');
                 }
             };
 
@@ -1142,9 +1142,9 @@ inline void handle_api_data() {
     bool overdue = sensors.isOverdue();
     int mic_peak = (int)g_mic_last_peak;
 
-    bool wifi_ok = (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0));
-    String ssid_safe = wifi_ok ? escape_json_str(WiFi.SSID()) : "";
-    String ip_safe   = wifi_ok ? WiFi.localIP().toString() : "";
+    bool wifi_ok = has_verified_home_wifi();
+    String ssid_safe = wifi_ok ? escape_json_str(get_home_wifi_ssid()) : "";
+    String ip_safe   = wifi_ok ? get_home_wifi_ip() : "";
 
     char json_buf[768];
     snprintf(json_buf, sizeof(json_buf),

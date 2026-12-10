@@ -27,6 +27,26 @@ extern volatile bool g_mic_active_listening;
 
 extern Adafruit_SSD1306 display;
 extern bool g_oled_online;
+extern bool g_home_wifi_ok;
+extern IPAddress g_home_wifi_ip;
+
+// Explicit OLED Screen Mode ID (prevents 0xAE blanking during normal in-screen telemetry updates!)
+enum OledScreenMode : uint8_t {
+    OLED_SCREEN_NONE = 0,
+    OLED_SCREEN_BOOT,
+    OLED_SCREEN_MAIN,
+    OLED_SCREEN_MENU,
+    OLED_SCREEN_SAVED,
+    OLED_SCREEN_QR
+};
+
+// Self-Healing OLED Charge-Pump Watchdog & Differential Shadow Buffer (Zero-Wipe Instant Switch)
+static bool s_oled_i2c_fault = false;
+static unsigned long s_last_oled_cp_kick_ms = 0;
+static uint8_t s_oled_shadow[1024] = {0};
+static bool s_oled_shadow_valid = false;
+static OledScreenMode s_last_oled_screen = OLED_SCREEN_NONE;
+static unsigned long s_last_oled_full_sync_ms = 0;
 
 // Solid Zig-Zag Lightning Bolt (Iconic Sharp Shelf Design)
 inline void draw_lightning_bolt(int x, int y) {
@@ -41,8 +61,29 @@ inline void draw_lightning_bolt(int x, int y) {
 }
 
 // ============================================================================
+// CHARGE-PUMP SELF-HEAL MICRO-PULSE (0.45ms atomic OFF -> 0x8D 0x14 -> ON)
+// Revives SSD1306 if a silent breadboard brown-out or ESD spike tripped the
+// internal DC-DC charge pump while 0xAF remained latched. Completely invisible
+// to the eye (37x shorter than one 60Hz display frame) and never hammered at 6Hz!
+// ============================================================================
+inline void reengage_oled_charge_pump() {
+    Wire.beginTransmission(OLED_I2C_ADDR);
+    Wire.write(0x00);                        // Co = 0, D/C = 0 (Command Stream)
+    Wire.write(SSD1306_DISPLAYOFF);          // 0xAE: Clean OFF transition required by SSD1306 datasheet
+    Wire.write(SSD1306_CHARGEPUMP);          // 0x8D: Charge Pump Setting
+    Wire.write(0x14);                        // 0x14: Enable internal VCC charge pump
+    Wire.write(SSD1306_DISPLAYON);           // 0xAF: Turn panel right back ON (total tx ~0.45ms)
+    if (Wire.endTransmission() == 0) {
+        s_oled_i2c_fault = false;
+        s_last_oled_cp_kick_ms = millis();
+    }
+}
+
+// ============================================================================
 // HEXA HARDWARE DEFENSE SHIELD (ATOMIC SINGLE-TRANSACTION COMMAND STREAM)
-// Pairs double-byte commands (20 02, D3 00, DA 12, A8 3F) without intermediate STOP
+// Pairs all double-byte commands without intermediate STOP and restores EVERY
+// visual register (Clock, Precharge, VCOMH, Contrast, Fade-Out OFF) so random
+// I2C noise or micro-brownouts can NEVER leave the OLED panel black!
 // ============================================================================
 inline void enforce_hardware_shield() {
     Wire.beginTransmission(OLED_I2C_ADDR);
@@ -50,6 +91,8 @@ inline void enforce_hardware_shield() {
     Wire.write(SSD1306_DISPLAYALLON_RESUME); // 0xA4: Force release from 0xA5 white screen latch
     Wire.write(SSD1306_NORMALDISPLAY);       // 0xA6: Force normal non-inverted display
     Wire.write(SSD1306_DEACTIVATE_SCROLL);   // 0x2E: Force kill continuous scroll
+    Wire.write(0x23);                        // 0x23: Set Fade-Out and Blinking
+    Wire.write(0x00);                        // 0x00: Disable Fade-Out/Blinking (prevents silent fade-to-black!)
     Wire.write(SSD1306_MEMORYMODE);          // 0x20: Memory Addressing Mode
     Wire.write(0x02);                        // 0x02: Page Addressing Mode (quarantines each 8px row!)
     Wire.write(SSD1306_SETSTARTLINE | 0x00); // 0x40: Hardware line anchor Start Line 0
@@ -61,23 +104,76 @@ inline void enforce_hardware_shield() {
     Wire.write(0x12);                        // 0x12: Parameter for 0xDA (Alternative COM, 128x64)
     Wire.write(SSD1306_SETMULTIPLEX);        // 0xA8: Set Multiplex Ratio
     Wire.write(0x3F);                        // 0x3F: Parameter for 0xA8 (64 MUX scanlines)
+    Wire.write(SSD1306_SETDISPLAYCLOCKDIV);  // 0xD5: Display Clock Divide / Oscillator Freq
+    Wire.write(0x80);                        // 0x80: Standard oscillator freq (prevents black panel!)
+    Wire.write(SSD1306_SETPRECHARGE);        // 0xD9: Pre-Charge Period
+    Wire.write(0xF1);                        // 0xF1: Required for internal charge pump brightness!
+    Wire.write(SSD1306_SETVCOMDETECT);       // 0xDB: VCOMH Deselect Level
+    Wire.write(0x40);                        // 0x40: Standard brightness VCOMH
+    Wire.write(SSD1306_SETCONTRAST);         // 0x81: Contrast Control
+    Wire.write(0xCF);                        // 0xCF: High contrast (prevents black screen from contrast=0!)
     Wire.write(SSD1306_DISPLAYON);           // 0xAF: Ensure Display ON
-    Wire.endTransmission();
+    if (Wire.endTransmission() != 0) {
+        s_oled_i2c_fault = true;
+    }
 }
 
 // ============================================================================
 // ATOMIC PAGE-ANCHORED DISPLAY FLUSH (REPLACES Adafruit_SSD1306::display())
 // Eliminates Adafruit_SSD1306::display()'s split 0x21 [STOP] 0x00 [STOP] 0x7F
-// command sequence (where 0x7F triggers SETSTARTLINE=63 vertical jumps!) and
-// anchors every single 8px Page (0..7) and 64px half-row independently.
+// command sequence, uses differential dirty-page updates for ultra-fast in-place
+// edits (~15-35ms), and blanks panel atomically (0xAE -> flush -> 0xAF) ONLY on
+// full-screen switches (Main <-> Menu <-> Saved <-> QR) so screens snap cleanly
+// in ONE frame with ZERO top-to-bottom rolling/scrolling wipe effect!
 // ============================================================================
-inline void atomic_display_flush() {
+inline void atomic_display_flush(OledScreenMode screen_mode = OLED_SCREEN_MAIN, bool force_full = false) {
     uint8_t* buf = display.getBuffer();
     if (!buf) return;
 
-    enforce_hardware_shield();
+    unsigned long now = millis();
+    bool cp_kicked = false;
+
+    // Self-heal charge pump if an I2C fault occurred OR every 15s background watchdog (0.45ms invisible pulse)
+    if (s_oled_i2c_fault || (now - s_last_oled_cp_kick_ms >= 15000)) {
+        reengage_oled_charge_pump();
+        cp_kicked = true;
+    }
+
+    // Detect explicit full-screen switch (e.g. MAIN <-> MENU <-> SAVED <-> QR)
+    bool screen_switched = (s_oled_shadow_valid &&
+                            screen_mode != OLED_SCREEN_NONE &&
+                            s_last_oled_screen != OLED_SCREEN_NONE &&
+                            screen_mode != s_last_oled_screen);
+
+    // Determine which 8px pages actually changed since last flush
+    bool periodic_resync = force_full || screen_switched || !s_oled_shadow_valid || cp_kicked || (now - s_last_oled_full_sync_ms >= 5000);
+    uint8_t dirty_mask = 0;
+    for (uint8_t page = 0; page < 8; page++) {
+        bool changed = !s_oled_shadow_valid || (memcmp(&buf[page * 128], &s_oled_shadow[page * 128], 128) != 0);
+        if (changed || periodic_resync) dirty_mask |= (uint8_t)(1U << page);
+    }
+
+    // Fast path: nothing changed and not due for periodic resync -> keep hardware shield locked & exit cleanly
+    if (dirty_mask == 0) {
+        enforce_hardware_shield();
+        return;
+    }
+
+    // Zero-Wipe Instant Cut: ONLY blank panel (0xAE) on explicit screen switches (MAIN <-> MENU <-> SAVED <-> QR).
+    // In-screen live telemetry updates (clock ticks, distance, PIR, menu edits) NEVER send 0xAE -> ZERO black blinks!
+    bool instant_cut = screen_switched;
+    if (instant_cut) {
+        Wire.beginTransmission(OLED_I2C_ADDR);
+        Wire.write(0x00);               // Command stream
+        Wire.write(SSD1306_DISPLAYOFF); // 0xAE: Hide mid-transfer scanout -> ZERO top-to-bottom rolling wipe!
+        Wire.endTransmission();
+    } else {
+        enforce_hardware_shield();
+    }
 
     for (uint8_t page = 0; page < 8; page++) {
+        if ((dirty_mask & (uint8_t)(1U << page)) == 0) continue;
+
         // 1. Atomic Page + Col 0 + Vertical Line Anchor for left half (cols 0..63)
         Wire.beginTransmission(OLED_I2C_ADDR);
         Wire.write(0x00);                        // Command stream
@@ -108,8 +204,19 @@ inline void atomic_display_flush() {
         Wire.write(0x40);                        // Data stream
         Wire.write(&buf[page * 128 + 64], 64);
         Wire.endTransmission();
+
+        memcpy(&s_oled_shadow[page * 128], &buf[page * 128], 128);
     }
 
+    s_oled_shadow_valid = true;
+    if (screen_mode != OLED_SCREEN_NONE) {
+        s_last_oled_screen = screen_mode;
+    }
+    if (periodic_resync) {
+        s_last_oled_full_sync_ms = now;
+    }
+
+    // Re-anchor all registers & atomically turn panel ON (0xAF) revealing the entire new screen in 1 instant frame!
     enforce_hardware_shield();
 }
 
@@ -126,7 +233,7 @@ inline void show_boot_screen() {
     display.println(F("SYSTEM BOOTING..."));
     display.setCursor(16, 48);
     display.println(F("AI SENSORS INIT"));
-    atomic_display_flush();
+    atomic_display_flush(OLED_SCREEN_BOOT);
 }
 
 inline void show_boot_voice_screen() {
@@ -142,7 +249,7 @@ inline void show_boot_voice_screen() {
     display.println(F("CHAO BAN!"));
     display.setCursor(8, 48);
     display.println(F("Tro ly den thong minh"));
-    atomic_display_flush();
+    atomic_display_flush(OLED_SCREEN_BOOT);
 }
 
 inline void draw_menu_screen() {
@@ -195,7 +302,7 @@ inline void draw_menu_screen() {
     display.setCursor(2, 54);
     display.print(F("Xoay:Chinh | Giu:Luu"));
 
-    atomic_display_flush();
+    atomic_display_flush(OLED_SCREEN_MENU);
 }
 
 inline void draw_save_toast() {
@@ -250,23 +357,55 @@ inline void draw_save_toast() {
         display.printf("Mode: %s", LightingManager::getPreset(lighting.getMode()).name);
     }
 
-    atomic_display_flush();
+    atomic_display_flush(OLED_SCREEN_SAVED);
 }
 
-// On-Demand Dual Static QR Screen (0 bytes RAM, 0 CPU QR generation):
-// - If already connected to Home Wi-Fi: shows static QR for http://smartlamp.local (direct control!)
-// - If not connected to Home Wi-Fi: shows static QR for SmartLamp-AI SoftAP (Wi-Fi setup)
+// Clean minimalist confirmation screen shown briefly (~1.2s) when saving settings from Menu
+// Pure black background (~8% lit pixels — zero white-curtain box) + instant zero-wipe cut!
+inline void draw_saved_notice_screen() {
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextWrap(false);
+    display.setTextSize(1);
+
+    // Centered header: "DA LUU CAI DAT" (14 chars * 6px = 84px -> x = (128 - 84)/2 = 22)
+    display.setCursor(22, 12);
+    display.print(F("DA LUU CAI DAT"));
+    display.drawFastHLine(16, 24, 96, SSD1306_WHITE);
+
+    // Saved settings summary
+    display.setCursor(16, 33);
+    if (lighting.getBrightness() == 0) {
+        display.printf("Sang: TAT | %dK", lighting.getCct());
+    } else {
+        display.printf("Sang:%d%% | %dK", lighting.getBrightness(), lighting.getCct());
+    }
+    display.setCursor(16, 46);
+    display.printf("Che do: %s", LightingManager::getPreset(lighting.getMode()).name);
+
+    atomic_display_flush(OLED_SCREEN_SAVED);
+}
+
+// On-Demand Universal 1-QR Screen (0 bytes RAM, 0 CPU QR generation):
+// - Always displays universal SmartLamp-AI Wi-Fi QR so 100% of Android & iOS phones auto-connect
+//   without mDNS (.local) failures or manual Wi-Fi switching!
+// - Captive Portal automatically checks WiFi.status():
+//     * Not connected to Home Wi-Fi -> opens /wifi setup page
+//     * Already connected to Home Wi-Fi -> jumps straight to / control & live sensors!
 inline void draw_wifi_qr_screen() {
     display.clearDisplay();
     display.setTextWrap(false);
     enforce_hardware_shield();
 
-    bool sta_ready = (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0));
-    const uint8_t* bmp = sta_ready ? LAN_URL_QR_BITMAP : WIFI_QR_BITMAP;
-    uint8_t mods = sta_ready ? LAN_URL_QR_MODULES : WIFI_QR_MODULES;
-    uint8_t pad = (uint8_t)((64 - (mods << 1)) >> 1); // 7px for 25x25, 3px for 29x29
+    bool sta_ready = (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) || g_home_wifi_ok;
+    IPAddress disp_ip = (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0))
+                            ? WiFi.localIP()
+                            : g_home_wifi_ip;
+    const uint8_t* bmp = WIFI_QR_BITMAP;
+    uint8_t mods = WIFI_QR_MODULES;
+    uint8_t pad = (uint8_t)((64 - (mods << 1)) >> 1); // 3px quiet zone around 29x29 (58x58px)
 
-    // Left 64x64: White Quiet Zone + 2x scaled static QR modules from PROGMEM
+    // Left 64x64: White Quiet Zone + 2x scaled universal Wi-Fi QR modules from PROGMEM
     display.fillRect(0, 0, 64, 64, SSD1306_WHITE);
     for (uint8_t r = 0; r < mods; r++) {
         uint16_t row_off = (uint16_t)r * WIFI_QR_ROW_BYTES;
@@ -278,27 +417,26 @@ inline void draw_wifi_qr_screen() {
         }
     }
 
-    // Right 64x64: Context-aware concise info
+    // Right 64x64: Universal 1-QR Status + Live LAN IP when Home Wi-Fi is connected
     display.setTextColor(SSD1306_WHITE);
     display.setTextSize(1);
     if (sta_ready) {
         display.setCursor(68, 2);
-        display.print(F("WEB LAN"));
+        display.print(F("WIFI OK"));
         display.drawFastHLine(68, 12, 58, SSD1306_WHITE);
 
         display.setCursor(68, 16);
-        display.print(F("smartlamp"));
+        display.print(F("Quet: Xem"));
         display.setCursor(68, 25);
-        display.print(F(".local"));
+        display.print(F("IP LAN:"));
 
-        IPAddress ip = WiFi.localIP();
-        display.setCursor(68, 37);
-        display.printf("%u.%u.", ip[0], ip[1]);
-        display.setCursor(68, 45);
-        display.printf("%u.%u", ip[2], ip[3]);
+        display.setCursor(68, 35);
+        display.printf("%u.%u.", disp_ip[0], disp_ip[1]);
+        display.setCursor(68, 44);
+        display.printf("%u.%u", disp_ip[2], disp_ip[3]);
     } else {
         display.setCursor(68, 2);
-        display.print(F("WIFI QR"));
+        display.print(F("SETUP QR"));
         display.drawFastHLine(68, 12, 58, SSD1306_WHITE);
 
         display.setCursor(68, 17);
@@ -314,7 +452,7 @@ inline void draw_wifi_qr_screen() {
     display.setCursor(68, 56);
     display.print(F("Click:Exit"));
 
-    atomic_display_flush();
+    atomic_display_flush(OLED_SCREEN_QR);
 }
 
 inline void update_oled_display() {
@@ -325,6 +463,8 @@ inline void update_oled_display() {
             if (display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR, false, false) || 
                 display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR_ALT, false, false)) {
                 g_oled_online = true;
+                s_oled_shadow_valid = false;
+                s_last_oled_screen = OLED_SCREEN_NONE;
                 display.setTextWrap(false);
                 Wire.setClock(I2C_CLOCK_SPEED);
                 Serial.println("[OLED] SSD1306 Hot-Plug Detected & Initialized!");
@@ -342,6 +482,13 @@ inline void update_oled_display() {
     // 100% Smooth inline rendering: No curtain-drop popup overlays taking over the screen!
     if (lighting.isMenuActive()) {
         draw_menu_screen();
+        return;
+    }
+
+    // Brief clean confirmation ("DA LUU CAI DAT") right after saving settings from Menu
+    if (lighting.getToastType() == LightingManager::TOAST_SETTINGS_SAVED &&
+        millis() < lighting.getShowToastUntil()) {
+        draw_saved_notice_screen();
         return;
     }
 
@@ -534,9 +681,9 @@ inline void update_oled_display() {
         display.fillRect(1, 57, progress_w, 5, SSD1306_WHITE);
     }
     display.setCursor(100, 56);
-    display.printf("%2um", min((uint32_t)45, s_min));
+    display.print(F(" 45'"));
 
-    atomic_display_flush();
+    atomic_display_flush(OLED_SCREEN_MAIN);
 }
 
 inline bool init_oled_display() {
@@ -544,11 +691,13 @@ inline bool init_oled_display() {
     if (display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR, false, false) || 
         display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR_ALT, false, false)) {
         g_oled_online = true;
+        s_oled_shadow_valid = false;
+        s_last_oled_screen = OLED_SCREEN_NONE;
         display.setTextWrap(false);
         Wire.setClock(I2C_CLOCK_SPEED);
         enforce_hardware_shield();
         display.clearDisplay();
-        atomic_display_flush();
+        atomic_display_flush(OLED_SCREEN_NONE, true);
         delay(20);
         show_boot_screen();
         Serial.println("[OLED] SSD1306 128x64 ONLINE!");

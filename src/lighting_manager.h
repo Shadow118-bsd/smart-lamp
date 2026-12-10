@@ -189,13 +189,7 @@ public:
                 togglePower();
             }
         }
-
-        // 5. Auto-exit Wi-Fi QR Screen after 60s to prevent OLED burn-in
-        if (m_qr_active && (now - m_qr_started_ms >= QR_AUTO_EXIT_MS)) {
-            m_qr_active = false;
-            m_oled_need_refresh = true;
-            Serial.println(F("[ROTARY] Wi-Fi QR Screen auto-closed (60s timeout) -> Returning to Home."));
-        }
+        // QR Screen stays persistently displayed until user clicks the rotary button once to return to Home.
     }
 
     // Mathematical Optical Core: Gamma 2.2 Curve & CCT Kelvin Mixing with Deadzone Compensation
@@ -464,11 +458,12 @@ private:
 
     // Thao tác Long Press (>= 1.0s): Ở Home = Mở Menu; Ở Menu = Lưu NVS & Thoát Menu
     void onButtonLongPress() {
+        if (m_qr_active) return; // Giữ màn QR cho tới khi bấm 1 lần để thoát
         if (!m_menu_active) {
             // Ở Home: Nhấn giữ 1s -> Mở Menu cài đặt
             m_menu_active = true;
             m_menu_cursor = 0;
-            if (m_tone_cb) m_tone_cb(1000.0f, 40, 0.18f);
+            if (m_tone_cb) m_tone_cb(1000.0f, 40, 0.08f);
             m_oled_need_refresh = true;
             Serial.println(F("[ROTARY] Menu Opened via Long-Press (1.0s). Cursor at: Do sang"));
         } else {
@@ -476,15 +471,15 @@ private:
             m_menu_active = false;
             m_is_quick_adjust = false;
             m_toast_type = TOAST_SETTINGS_SAVED;
-            m_show_toast_until = millis() + 1200; // Toast xác nhận 1.2s
+            m_show_toast_until = millis() + 1200; // Thông báo "DA LUU CAI DAT" trong 1.2s
 
             saveToNvs();
             applyPwm();
 
             if (m_tone_cb) {
-                m_tone_cb(880.0f, 60, 0.20f);
-                delay(20);
-                m_tone_cb(1318.5f, 100, 0.20f); // Chuông đôi xác nhận
+                m_tone_cb(880.0f, 50, 0.08f);
+                delay(15);
+                m_tone_cb(1318.5f, 80, 0.08f); // Chuông đôi êm dịu, bảo vệ nguồn 3.3V cho OLED
             }
 
             m_oled_need_refresh = true;
