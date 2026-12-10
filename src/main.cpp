@@ -46,7 +46,12 @@ bool g_oled_online = false;
 bool g_speaker_online = false;
 bool g_mic_online = false;
 volatile bool g_mic_active_listening = false;
+volatile bool g_mic_user_muted = false;
+volatile bool g_mic_voice_active = false;
+volatile bool g_speaker_playing = false;
+volatile unsigned long g_mic_mute_until_ms = 0;
 volatile int16_t g_mic_last_peak = 0;
+volatile uint16_t g_mic_last_mae = 0;
 volatile int32_t g_mic_max_l = 0;
 volatile int32_t g_mic_max_r = 0;
 volatile int g_mic_last_res = -999;
@@ -132,6 +137,8 @@ void handle_serial_char(char c) {
                 play_startup_chime();
             } else if (cmd == "PLAY_VOICE" || cmd == "TEST_VOICE") {
                 play_boot_voice();
+            } else if (cmd == "PLAY_WIFI_ERR" || cmd == "TEST_WIFI_ERR") {
+                play_wifi_error_voice(2);
             } else if (cmd == "CHECK_MIC") {
                 Serial.printf("[MIC_CHECK] res=%d, bytes=%u, peak=%d, max_raw=%ld, s0=%ld, s1=%ld\n",
                               g_mic_last_res, g_mic_last_bytes_read, (int)g_mic_last_peak, (long)g_mic_max_raw, (long)g_mic_s0, (long)g_mic_s1);
@@ -178,8 +185,8 @@ void setup() {
     setCpuFrequencyMhz(160); // 160MHz eliminates overheating, cuts power ~40% while preserving full APB/I2S/PWM clock accuracy
     Serial.setRxBufferSize(16384); // Expand USB-CDC RX buffer to 16KB to prevent ANY byte loss
     Serial.begin(115200);
-    // Brief Power-On Stabilization before energizing I2C & OLED welcome screen
-    delay(400);
+    // Power-On Rail Stabilization (750ms lets USB/5V capacitors & MAX98357A settle cleanly on cold plug-in)
+    delay(750);
 
     Serial.println("\n========================================================");
     Serial.println("  💡 SMART DESK LAMP — CLEAN ARCHITECTURE BOOTING ");
@@ -339,8 +346,8 @@ void loop() {
         lighting.capBrightness(20);
     }
 
-    // 🧠 Update Edge-First Offline Reflex Logic (Feature 2)
-    offline_reflex.update();
+    // 🧠 Update Edge-First Offline Reflex Logic (Feature 2 + Offline Wi-Fi 2x Voice Alert)
+    offline_reflex.update(lighting.isQrScreenActive() || is_wifi_reconnecting());
 
     // Ensure UDP sockets are cleanly bound once Wi-Fi is connected AND valid IP is assigned by DHCP
     if (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) {

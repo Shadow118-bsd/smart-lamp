@@ -69,6 +69,7 @@ def main():
         ("test_system_integration_guards", "11. Chống Xung Đột Chân GPIO, Bus I2C, Ngoại Vi & Nhiễu Chéo"),
         ("test_esp32_memory_budget",       "12. Ngân Sách Bộ Nhớ ESP32-S3 SuperMini (4MB Flash / 320KB RAM)"),
         ("test_bug_regression_guards",     "13. Hồi Quy 9 Nhóm Lỗi Thực Tế & Khóa Logic Chuẩn (BUG-01..09)"),
+        ("test_alexa_single_mic_voice",    "14. Mic Đơn INMP441, Stream Loa & Cảnh Báo Mất Wi-Fi Kiểu Alexa"),
     ]
 
     summaries = []

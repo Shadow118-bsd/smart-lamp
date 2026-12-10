@@ -5,14 +5,21 @@
 #include "driver/i2s.h"
 #include "../config/hardware_pins.h"
 #include "../boot_voice_data.h"
+#include "../wifi_error_voice_data.h"
 #include "../ui/oled_dashboard.h"
 
 /*
  * ======================================================================================
  *   SMART DESK LAMP — AUDIO SUBSYSTEM (I2S SPEAKER & I2S MICROPHONE)
  *   - MAX98357A I2S Mono 3W Amplifier on I2S_NUM_1
- *   - INMP441 I2S Microphone with 6-stage DSP & Acoustic VAD on I2S_NUM_0
- *   - Non-blocking tone synthesizer, chime player, and PROGMEM voice playback
+ *     * Clean speaker_acquire() / speaker_release() via i2s_driver_install/uninstall
+ *       (eliminates ESP32-S3 IDF 4.4 i2s_stop/i2s_start GDMA silent lockup AND kills
+ *       idle 16kHz whine cleanly via MAX98357A hardware auto-shutdown!)
+ *     * Explicit .mck_io_num = I2S_PIN_NO_CHANGE (prevents GPIO 0 MCLK hijack)
+ *     * 48ms digital-silence warmup lets MAX98357A lock 512kHz BCLK/16kHz LRC pop-free
+ *   - INMP441 I2S Microphone (Single Hardware Source) with 6-stage DSP & VAD on I2S_NUM_0
+ *   - Unlimited-duration chunked UDP/Serial voice streamer (8KB staging buffer)
+ *   - Acoustic echo self-mute while speaker plays + offline Wi-Fi error 2x voice alert
  * ======================================================================================
  */
 
@@ -24,7 +31,12 @@ extern volatile bool g_udp_ready;
 extern bool g_speaker_online;
 extern bool g_mic_online;
 extern volatile bool g_mic_active_listening;
+extern volatile bool g_mic_user_muted;
+extern volatile bool g_mic_voice_active;
+extern volatile bool g_speaker_playing;
+extern volatile unsigned long g_mic_mute_until_ms;
 extern volatile int16_t g_mic_last_peak;
+extern volatile uint16_t g_mic_last_mae;
 extern volatile int32_t g_mic_max_l;
 extern volatile int32_t g_mic_max_r;
 extern volatile int g_mic_last_res;
@@ -33,11 +45,40 @@ extern volatile int32_t g_mic_s0;
 extern volatile int32_t g_mic_s1;
 extern volatile int32_t g_mic_max_raw;
 
-#define VOICE_RAM_BUFFER_MAX (32 * 1024) // 32KB = 1.0s audio buffer (frees 32KB SRAM for FreeRTOS)
+// 8KB jitter pre-buffer for unlimited chunked streaming (saves 24KB SRAM vs old 32KB cap)
+#define VOICE_RAM_BUFFER_MAX (8 * 1024)
+#define VOICE_PREBUFFER_BYTES 4096 // ~128ms @ 16kHz 16-bit mono absorbs Wi-Fi jitter cleanly
 static uint8_t s_voice_ram_buffer[VOICE_RAM_BUFFER_MAX];
+static bool s_speaker_driver_active = false;
 
-inline void init_i2s_speaker() {
-    Serial.println("[MAX98357A] Initializing I2S Speaker (BCLK=10, LRC=11, DIN=12)...");
+inline void speaker_park_pins_low() {
+    // Hold I2S TX lines cleanly LOW while idle so MAX98357A stays in zero-noise auto-shutdown
+    pinMode(PIN_I2S_BCLK, OUTPUT);
+    pinMode(PIN_I2S_LRC, OUTPUT);
+    pinMode(PIN_I2S_DIN, OUTPUT);
+    digitalWrite(PIN_I2S_BCLK, LOW);
+    digitalWrite(PIN_I2S_LRC, LOW);
+    digitalWrite(PIN_I2S_DIN, LOW);
+}
+
+inline void speaker_write_silence_ms(uint32_t duration_ms) {
+    if (!s_speaker_driver_active || duration_ms == 0) return;
+    static const int16_t zero_chunk[128 * 2] = {0};
+    uint32_t total_samples = (16000UL * duration_ms) / 1000UL;
+    uint32_t sent = 0;
+    while (sent < total_samples) {
+        uint32_t chunk = min((uint32_t)128, total_samples - sent);
+        size_t written = 0;
+        i2s_write(I2S_NUM_1, zero_chunk, chunk * 4, &written, pdMS_TO_TICKS(100));
+        sent += chunk;
+    }
+}
+
+// Freshly install I2S_NUM_1 pop-free: zero DMA BEFORE attaching pins + 32ms silent clock-lock warmup
+inline bool speaker_acquire() {
+    if (!g_speaker_online) return false;
+    if (s_speaker_driver_active) return true;
+
     i2s_config_t i2s_config = {
         .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
         .sample_rate = 16000,
@@ -45,12 +86,79 @@ inline void init_i2s_speaker() {
         .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
         .communication_format = I2S_COMM_FORMAT_STAND_I2S,
         .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-        .dma_buf_count = 12,
+        .dma_buf_count = 6,   // 6 * 256 = 1536 samples = 96ms ring (drains cleanly with >=128ms tail silence)
         .dma_buf_len = 256,
         .use_apll = false,
-        .tx_desc_auto_clear = true
+        .tx_desc_auto_clear = true,
+        .fixed_mclk = 0,
+        .mclk_multiple = I2S_MCLK_MULTIPLE_DEFAULT,
+        .bits_per_chan = I2S_BITS_PER_CHAN_DEFAULT
     };
     i2s_pin_config_t pin_config = {
+        .mck_io_num = I2S_PIN_NO_CHANGE,
+        .bck_io_num = PIN_I2S_BCLK,
+        .ws_io_num = PIN_I2S_LRC,
+        .data_out_num = PIN_I2S_DIN,
+        .data_in_num = I2S_PIN_NO_CHANGE
+    };
+
+    esp_err_t err = i2s_driver_install(I2S_NUM_1, &i2s_config, 0, NULL);
+    if (err != ESP_OK) {
+        Serial.printf("[MAX98357A] speaker_acquire install failed: %d\n", err);
+        return false;
+    }
+    // CRITICAL POP-FREE ORDER: Zero all DMA buffers BEFORE connecting physical I2S pins to MAX98357A!
+    i2s_zero_dma_buffer(I2S_NUM_1);
+    i2s_set_pin(I2S_NUM_1, &pin_config);
+
+    // Proven strong drive capability for 512kHz BCLK/LRC over breadboard DuPont jumper wires
+    gpio_set_drive_capability((gpio_num_t)PIN_I2S_BCLK, GPIO_DRIVE_CAP_3);
+    gpio_set_drive_capability((gpio_num_t)PIN_I2S_LRC, GPIO_DRIVE_CAP_3);
+    gpio_set_drive_capability((gpio_num_t)PIN_I2S_DIN, GPIO_DRIVE_CAP_3);
+
+    s_speaker_driver_active = true;
+    g_speaker_playing = true;
+
+    // 48ms silent warmup: lets MAX98357A exit auto-shutdown & lock BCLK/LRC pop-free before first sample
+    speaker_write_silence_ms(48);
+    return true;
+}
+
+inline void speaker_release(uint32_t tail_silence_ms = 140, uint32_t mic_mute_tail_ms = 400) {
+    if (s_speaker_driver_active) {
+        // CRITICAL: Always flush >= 128ms silence (> 96ms DMA ring) so every short tone (50ms..80ms)
+        // finishes playing 100% BEFORE uninstalling I2S -> ZERO chopped/distorted beeps & ZERO click!
+        uint32_t safe_tail_ms = max((uint32_t)128, tail_silence_ms);
+        speaker_write_silence_ms(safe_tail_ms);
+        vTaskDelay(pdMS_TO_TICKS(12));
+        i2s_zero_dma_buffer(I2S_NUM_1);
+        i2s_driver_uninstall(I2S_NUM_1);
+        s_speaker_driver_active = false;
+        speaker_park_pins_low();
+    }
+    g_speaker_playing = false;
+    g_mic_mute_until_ms = millis() + mic_mute_tail_ms;
+}
+
+inline void init_i2s_speaker() {
+    Serial.println("[MAX98357A] Initializing I2S Speaker (BCLK=10, LRC=11, DIN=12 on I2S_NUM_1)...");
+    i2s_config_t i2s_config = {
+        .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
+        .sample_rate = 16000,
+        .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+        .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
+        .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+        .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+        .dma_buf_count = 6,
+        .dma_buf_len = 256,
+        .use_apll = false,
+        .tx_desc_auto_clear = true,
+        .fixed_mclk = 0,
+        .mclk_multiple = I2S_MCLK_MULTIPLE_DEFAULT,
+        .bits_per_chan = I2S_BITS_PER_CHAN_DEFAULT
+    };
+    i2s_pin_config_t pin_config = {
+        .mck_io_num = I2S_PIN_NO_CHANGE,
         .bck_io_num = PIN_I2S_BCLK,
         .ws_io_num = PIN_I2S_LRC,
         .data_out_num = PIN_I2S_DIN,
@@ -58,18 +166,13 @@ inline void init_i2s_speaker() {
     };
     esp_err_t err = i2s_driver_install(I2S_NUM_1, &i2s_config, 0, NULL);
     if (err == ESP_OK) {
-        i2s_set_pin(I2S_NUM_1, &pin_config);
         i2s_zero_dma_buffer(I2S_NUM_1);
-
-        // Ensure strong high-fidelity drive capability for I2S clocks & data on jumper wires
-        gpio_set_drive_capability((gpio_num_t)PIN_I2S_BCLK, GPIO_DRIVE_CAP_3);
-        gpio_set_drive_capability((gpio_num_t)PIN_I2S_LRC, GPIO_DRIVE_CAP_3);
-        gpio_set_drive_capability((gpio_num_t)PIN_I2S_DIN, GPIO_DRIVE_CAP_3);
-
-        // Stop I2S clocks when idle so MAX98357A enters hardware auto-shutdown (kills idle ticks & 16kHz whine!)
-        i2s_stop(I2S_NUM_1);
+        i2s_set_pin(I2S_NUM_1, &pin_config);
+        i2s_driver_uninstall(I2S_NUM_1);
+        speaker_park_pins_low();
+        s_speaker_driver_active = false;
         g_speaker_online = true;
-        Serial.println("[MAX98357A] I2S Speaker ONLINE (Auto-Shutdown on Idle)!");
+        Serial.println("[MAX98357A] I2S Speaker ONLINE (Clean GDMA Lifecycle + Auto-Shutdown on Idle)!");
     } else {
         Serial.printf("[MAX98357A] I2S Driver install failed: %d\n", err);
     }
@@ -87,9 +190,13 @@ inline void init_i2s_microphone() {
         .dma_buf_count = 8,
         .dma_buf_len = 256,
         .use_apll = false,
-        .tx_desc_auto_clear = false
+        .tx_desc_auto_clear = false,
+        .fixed_mclk = 0,
+        .mclk_multiple = I2S_MCLK_MULTIPLE_DEFAULT,
+        .bits_per_chan = I2S_BITS_PER_CHAN_DEFAULT
     };
     i2s_pin_config_t pin_config = {
+        .mck_io_num = I2S_PIN_NO_CHANGE,
         .bck_io_num = PIN_MIC_SCK,
         .ws_io_num = PIN_MIC_WS,
         .data_out_num = I2S_PIN_NO_CHANGE,
@@ -125,13 +232,28 @@ inline void mic_stream_task(void* pvParameters) {
         }
 
         unsigned long now = millis();
-        g_mic_active_listening = true;
+        bool muted = g_mic_user_muted || g_speaker_playing || (now < g_mic_mute_until_ms);
+        g_mic_active_listening = !muted;
 
         size_t bytes_read = 0;
         esp_err_t res = i2s_read(I2S_NUM_0, raw_buffer, sizeof(raw_buffer), &bytes_read, pdMS_TO_TICKS(100));
         g_mic_last_res = (int)res;
         g_mic_last_bytes_read = (uint32_t)bytes_read;
         if (res == ESP_OK && bytes_read > 0) {
+            static int16_t tx_buffer[512];
+            static size_t tx_count = 0;
+
+            if (muted) {
+                // Keep draining I2S DMA cleanly while speaker is active or user muted mic (zero echo loop!)
+                g_mic_last_peak = 0;
+                g_mic_last_mae = 0;
+                g_mic_voice_active = false;
+                tx_count = 0;
+                voice_hangover_until_ms = 0;
+                vTaskDelay(pdMS_TO_TICKS(4));
+                continue;
+            }
+
             size_t samples = bytes_read / 4;
             int16_t max_peak = 0;
             uint32_t sum_abs = 0;
@@ -191,15 +313,14 @@ inline void mic_stream_task(void* pvParameters) {
 
             // Multi-sample Acoustic VAD
             uint32_t mae = (samples > 0) ? (sum_abs / samples) : 0;
+            g_mic_last_mae = (uint16_t)min((uint32_t)65535, mae);
             bool is_voice_frame = (max_peak >= 320 && mae >= 45 && count_above_thresh >= 8);
             if (is_voice_frame) {
                 voice_hangover_until_ms = now + 1800; // Hold open for 1.8s
             }
+            g_mic_voice_active = (now < voice_hangover_until_ms);
 
-            // Stream PCM audio chunk over Wi-Fi UDP
-            static int16_t tx_buffer[512];
-            static size_t tx_count = 0;
-
+            // Stream PCM audio chunk over Wi-Fi UDP (12345) exclusively from onboard INMP441
             for (size_t s = 0; s < samples && tx_count < 512; s++) {
                 tx_buffer[tx_count++] = pcm_buffer[s];
             }
@@ -231,138 +352,209 @@ inline void mic_stream_task(void* pvParameters) {
     }
 }
 
+// Helper: Stream arbitrary-length 16-bit mono PCM byte chunk directly to I2S_NUM_1 DMA
+inline void write_mono_pcm_chunk_to_i2s(
+    const uint8_t* data,
+    size_t len,
+    bool& has_carry,
+    uint8_t& carry_byte,
+    int gain_mul,
+    int16_t clamp_max
+) {
+    if (!data || len == 0 || !s_speaker_driver_active) return;
+
+    int16_t stereo_chunk[128 * 2];
+    size_t stereo_idx = 0;
+    size_t pos = 0;
+
+    auto push_sample = [&](int16_t raw_s) {
+        int32_t val = (int32_t)raw_s * gain_mul;
+        int16_t s = (int16_t)constrain(val, (int32_t)(-clamp_max), (int32_t)clamp_max);
+        stereo_chunk[stereo_idx * 2]     = s;
+        stereo_chunk[stereo_idx * 2 + 1] = s;
+        stereo_idx++;
+        if (stereo_idx >= 128) {
+            size_t written = 0;
+            i2s_write(I2S_NUM_1, stereo_chunk, stereo_idx * 4, &written, pdMS_TO_TICKS(100));
+            stereo_idx = 0;
+        }
+    };
+
+    // Stitch odd trailing byte from previous network/serial packet cleanly
+    if (has_carry && len >= 1) {
+        int16_t stitched = (int16_t)((uint16_t)carry_byte | ((uint16_t)data[0] << 8));
+        has_carry = false;
+        pos = 1;
+        push_sample(stitched);
+    }
+
+    while (pos + 1 < len) {
+        int16_t sample = (int16_t)((uint16_t)data[pos] | ((uint16_t)data[pos + 1] << 8));
+        pos += 2;
+        push_sample(sample);
+    }
+
+    if (pos < len) {
+        carry_byte = data[pos];
+        has_carry = true;
+    }
+
+    if (stereo_idx > 0) {
+        size_t written = 0;
+        i2s_write(I2S_NUM_1, stereo_chunk, stereo_idx * 4, &written, pdMS_TO_TICKS(100));
+    }
+}
+
 inline void stream_audio_from_serial(uint32_t total_bytes) {
-    if (!g_speaker_online) return;
+    if (!g_speaker_online || total_bytes < 4) return;
 
     Serial.println("ACK_READY");
     Serial.flush();
 
-    uint32_t to_receive = min(total_bytes, (uint32_t)VOICE_RAM_BUFFER_MAX);
-    to_receive &= (~1); // Strict 16-bit alignment
+    uint32_t target_bytes = total_bytes & (~1U);
+    uint32_t prebuf_target = min(target_bytes, (uint32_t)VOICE_PREBUFFER_BYTES);
     uint32_t received = 0;
+    uint32_t prebuf_len = 0;
+    bool i2s_started = false;
+    bool has_carry = false;
+    uint8_t carry_byte = 0;
+    uint8_t rx_chunk[512];
     unsigned long last_rx_ms = millis();
 
-    Serial.setTimeout(500);
-    while (received < to_receive && (millis() - last_rx_ms < 15000)) {
-        size_t want = min((size_t)512, (size_t)(to_receive - received));
-        size_t n = Serial.readBytes((char*)(s_voice_ram_buffer + received), want);
+    g_speaker_playing = true;
+    Serial.setTimeout(100);
+
+    while (received < target_bytes && (millis() - last_rx_ms < 4000)) {
+        size_t want = min(sizeof(rx_chunk), (size_t)(target_bytes - received));
+        size_t n = Serial.readBytes((char*)rx_chunk, want);
         if (n > 0) {
             received += n;
             last_rx_ms = millis();
-        } else {
-            delayMicroseconds(200);
-        }
-    }
 
-    if (total_bytes > to_receive) {
-        uint32_t excess = total_bytes - to_receive;
-        while (excess > 0 && (millis() - last_rx_ms < 1200)) {
-            int avail = Serial.available();
-            if (avail > 0) {
-                char dump[128];
-                size_t n = Serial.readBytes(dump, min((size_t)avail, sizeof(dump)));
-                excess -= n;
-                last_rx_ms = millis();
+            if (!i2s_started) {
+                size_t to_copy = min(n, (size_t)(VOICE_RAM_BUFFER_MAX - prebuf_len));
+                memcpy(s_voice_ram_buffer + prebuf_len, rx_chunk, to_copy);
+                prebuf_len += to_copy;
+
+                if (prebuf_len >= prebuf_target || received >= target_bytes) {
+                    i2s_started = speaker_acquire();
+                    if (i2s_started) {
+                        write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, 3, 20000);
+                        if (n > to_copy) {
+                            write_mono_pcm_chunk_to_i2s(rx_chunk + to_copy, n - to_copy, has_carry, carry_byte, 3, 20000);
+                        }
+                    }
+                }
             } else {
-                delayMicroseconds(200);
+                write_mono_pcm_chunk_to_i2s(rx_chunk, n, has_carry, carry_byte, 3, 20000);
             }
+        } else {
+            vTaskDelay(1);
         }
     }
 
-    Serial.printf("[AUDIO RX DONE] Target: %u, Got: %u bytes\n", to_receive, received);
+    if (!i2s_started && prebuf_len >= 4) {
+        i2s_started = speaker_acquire();
+        if (i2s_started) {
+            write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, 3, 20000);
+        }
+    }
+
+    if (i2s_started) {
+        speaker_release(140, 450);
+        enforce_hardware_shield();
+    } else {
+        g_speaker_playing = false;
+    }
+
+    Serial.printf("[AUDIO RX DONE] Target: %u, Streamed: %u bytes\n", target_bytes, received);
     Serial.flush();
-
-    if (received < 4) return;
-
-    i2s_start(I2S_NUM_1);
-    i2s_zero_dma_buffer(I2S_NUM_1);
-    int16_t* pcm16 = (int16_t*)s_voice_ram_buffer;
-    size_t total_samples = received / 2;
-    int16_t stereo_chunk[128 * 2];
-
-    for (size_t i = 0; i < total_samples; i += 128) {
-        size_t chunk_count = min((size_t)128, total_samples - i);
-        for (size_t j = 0; j < chunk_count; j++) {
-            int32_t val = (int32_t)pcm16[i + j] * 4;
-            int16_t s = (int16_t)constrain(val, -29000, 29000);
-            stereo_chunk[j * 2]     = s;
-            stereo_chunk[j * 2 + 1] = s;
-        }
-        size_t written = 0;
-        i2s_write(I2S_NUM_1, stereo_chunk, chunk_count * 4, &written, pdMS_TO_TICKS(100));
-    }
-
-    delay(200);
-    i2s_zero_dma_buffer(I2S_NUM_1);
-    i2s_stop(I2S_NUM_1);
 }
 
 inline void stream_audio_from_udp(uint32_t total_bytes) {
-    if (!g_speaker_online) return;
+    if (!g_speaker_online || total_bytes < 4) return;
 
-    uint32_t to_receive = min(total_bytes, (uint32_t)VOICE_RAM_BUFFER_MAX);
-    to_receive &= (~1);
+    uint32_t target_bytes = total_bytes & (~1U);
+    uint32_t prebuf_target = min(target_bytes, (uint32_t)VOICE_PREBUFFER_BYTES);
     uint32_t received = 0;
+    uint32_t prebuf_len = 0;
+    bool i2s_started = false;
+    bool has_carry = false;
+    uint8_t carry_byte = 0;
+    uint8_t rx_pkt[1460];
     unsigned long last_rx_ms = millis();
 
-    while (received < to_receive && (millis() - last_rx_ms < 15000)) {
+    g_speaker_playing = true;
+
+    // Unlimited-duration direct chunked I2S playback with 4KB jitter pre-buffer (no 1-second 32KB cap!)
+    while (received < target_bytes) {
+        unsigned long idle_limit = (received == 0) ? 3500UL : 1600UL;
+        if (millis() - last_rx_ms >= idle_limit) break;
+
         int packet_size = udp_speaker.parsePacket();
         if (packet_size > 0) {
-            int want = min((int)packet_size, (int)(to_receive - received));
-            int n = udp_speaker.read((char*)(s_voice_ram_buffer + received), want);
+            int want = min((int)sizeof(rx_pkt), min(packet_size, (int)(target_bytes - received)));
+            int n = udp_speaker.read((char*)rx_pkt, want);
             if (n > 0) {
-                received += n;
+                received += (uint32_t)n;
                 last_rx_ms = millis();
+
+                if (!i2s_started) {
+                    size_t to_copy = min((size_t)n, (size_t)(VOICE_RAM_BUFFER_MAX - prebuf_len));
+                    memcpy(s_voice_ram_buffer + prebuf_len, rx_pkt, to_copy);
+                    prebuf_len += to_copy;
+
+                    if (prebuf_len >= prebuf_target || received >= target_bytes) {
+                        i2s_started = speaker_acquire();
+                        if (i2s_started) {
+                            write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, 3, 20000);
+                            if ((size_t)n > to_copy) {
+                                write_mono_pcm_chunk_to_i2s(rx_pkt + to_copy, (size_t)n - to_copy, has_carry, carry_byte, 3, 20000);
+                            }
+                        }
+                    }
+                } else {
+                    write_mono_pcm_chunk_to_i2s(rx_pkt, (size_t)n, has_carry, carry_byte, 3, 20000);
+                }
             }
         } else {
-            delayMicroseconds(200);
+            vTaskDelay(1); // Feed Core 1 IDLE watchdog while waiting for next UDP chunk
         }
     }
 
-    Serial.printf("[UDP AUDIO RX DONE] Target: %u, Got: %u bytes\n", to_receive, received);
-
-    if (received < 4) return;
-
-    i2s_start(I2S_NUM_1);
-    i2s_zero_dma_buffer(I2S_NUM_1);
-    int16_t* pcm16 = (int16_t*)s_voice_ram_buffer;
-    size_t total_samples = received / 2;
-    int16_t stereo_chunk[128 * 2];
-
-    for (size_t i = 0; i < total_samples; i += 128) {
-        size_t count = min((size_t)128, total_samples - i);
-        for (size_t j = 0; j < count; j++) {
-            int32_t val = (int32_t)pcm16[i + j] * 4;
-            int16_t s = (int16_t)constrain(val, -29000, 29000);
-            stereo_chunk[j * 2]     = s;
-            stereo_chunk[j * 2 + 1] = s;
+    if (!i2s_started && prebuf_len >= 4) {
+        i2s_started = speaker_acquire();
+        if (i2s_started) {
+            write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, 3, 20000);
         }
-        size_t written = 0;
-        i2s_write(I2S_NUM_1, stereo_chunk, count * 4, &written, pdMS_TO_TICKS(100));
     }
 
-    delay(200);
-    i2s_zero_dma_buffer(I2S_NUM_1);
-    i2s_stop(I2S_NUM_1);
+    if (i2s_started) {
+        speaker_release(140, 450);
+        enforce_hardware_shield(); // Re-anchor OLED after speaker burst
+    } else {
+        g_speaker_playing = false;
+    }
+
+    Serial.printf("[UDP AUDIO RX DONE] Target: %u, Streamed: %u bytes\n", target_bytes, received);
 }
 
-inline void play_tone(float freq_hz, uint32_t duration_ms, float volume = 0.5f) {
-    if (!g_speaker_online) return;
-    i2s_start(I2S_NUM_1);
+// Internal helper: stream a pure sine tone into an ALREADY-OPEN speaker session (zero click between notes)
+inline void speaker_write_tone_raw(float freq_hz, uint32_t duration_ms, float volume) {
+    if (!s_speaker_driver_active) return;
     const uint32_t sample_rate = 16000;
     uint32_t total_samples = (sample_rate * duration_ms) / 1000;
     int16_t buffer[128 * 2];
     size_t bytes_written = 0;
-    
+
     float phase = 0.0f;
     float phase_step = (2.0f * PI * freq_hz) / sample_rate;
-    
+
     uint32_t samples_generated = 0;
     while (samples_generated < total_samples) {
         uint32_t chunk_samples = min((uint32_t)128, total_samples - samples_generated);
         for (uint32_t i = 0; i < chunk_samples; i++) {
             float env = 1.0f;
-            // Smooth attack & decay to prevent clicking
             if (samples_generated + i < 150) {
                 env = (float)(samples_generated + i) / 150.0f;
             } else if (total_samples - (samples_generated + i) < 150) {
@@ -377,23 +569,31 @@ inline void play_tone(float freq_hz, uint32_t duration_ms, float volume = 0.5f) 
         i2s_write(I2S_NUM_1, buffer, chunk_samples * 4, &bytes_written, pdMS_TO_TICKS(100));
         samples_generated += chunk_samples;
     }
-    // Wait for DMA tail to drain before zeroing so short chimes (<192ms) actually play audibly
-    delay(min((uint32_t)120, duration_ms));
-    i2s_zero_dma_buffer(I2S_NUM_1);
-    i2s_stop(I2S_NUM_1);
+}
+
+inline void play_tone(float freq_hz, uint32_t duration_ms, float volume = 0.5f) {
+    bool already_open = s_speaker_driver_active;
+    if (!already_open && !speaker_acquire()) return;
+    speaker_write_tone_raw(freq_hz, duration_ms, volume);
+    if (!already_open) {
+        speaker_release(140, 250);
+    }
 }
 
 inline void play_startup_chime() {
     if (!g_speaker_online) return;
     Serial.println("[AUDIO] Playing gentle test chime (C5 -> E5 -> G5 -> C6)...");
-    // Safe low-current amplitude (0.20..0.25) prevents 5V/3.3V breadboard rail sag & OLED glitches
-    play_tone(523.25f, 100, 0.20f); // C5
-    delay(20);
-    play_tone(659.25f, 100, 0.20f); // E5
-    delay(20);
-    play_tone(783.99f, 100, 0.22f); // G5
-    delay(20);
-    play_tone(1046.50f, 180, 0.25f); // C6
+    if (!speaker_acquire()) return;
+    // Single unbroken I2S session across all 4 notes (zero start/stop pops + guaranteed clock lock!)
+    speaker_write_tone_raw(523.25f, 100, 0.20f); // C5
+    speaker_write_silence_ms(25);
+    speaker_write_tone_raw(659.25f, 100, 0.20f); // E5
+    speaker_write_silence_ms(25);
+    speaker_write_tone_raw(783.99f, 100, 0.22f); // G5
+    speaker_write_silence_ms(25);
+    speaker_write_tone_raw(1046.50f, 180, 0.25f); // C6
+    speaker_release(140, 300);
+    enforce_hardware_shield();
     Serial.println("[AUDIO] Startup chime completed.");
 }
 
@@ -403,25 +603,60 @@ inline void play_boot_voice() {
 
     show_boot_voice_screen();
 
-    i2s_start(I2S_NUM_1);
-    i2s_zero_dma_buffer(I2S_NUM_1);
+    if (!speaker_acquire()) return;
 
-    // Stream 16kHz 16-bit Mono samples from Flash PROGMEM directly to I2S DMA in 128-sample chunks with 6x hardware gain boost
+    // Stream 16kHz 16-bit Mono samples from Flash PROGMEM at safe 3x gain (+/-18000)
+    // Eliminates 6x hard clipping & 3W USB/breadboard brownout that tripped MAX98357A UVLO!
     int16_t stereo_chunk[128 * 2];
+    size_t total_written = 0;
     for (size_t i = 0; i < BOOT_VOICE_SAMPLE_COUNT; i += 128) {
         size_t count = min((size_t)128, (size_t)(BOOT_VOICE_SAMPLE_COUNT - i));
         for (size_t j = 0; j < count; j++) {
-            int32_t val = (int32_t)boot_voice_pcm[i + j] * 6;
-            int16_t s = (int16_t)constrain(val, -28000, 28000);
+            int32_t val = (int32_t)boot_voice_pcm[i + j] * 3;
+            int16_t s = (int16_t)constrain(val, -18000, 18000);
             stereo_chunk[j * 2]     = s;
             stereo_chunk[j * 2 + 1] = s;
         }
         size_t written = 0;
         i2s_write(I2S_NUM_1, stereo_chunk, count * 4, &written, pdMS_TO_TICKS(100));
+        total_written += written;
     }
 
-    delay(250);
-    i2s_zero_dma_buffer(I2S_NUM_1);
-    i2s_stop(I2S_NUM_1);
-    Serial.println("[AUDIO] Boot voice finished.");
+    speaker_release(160, 450);
+    enforce_hardware_shield();
+    Serial.printf("[AUDIO] Boot voice finished (written=%u bytes).\n", (unsigned int)total_written);
+}
+
+// Offline Alexa-style Wi-Fi disconnect voice prompt: "Loi ket noi Wi-Fi" (default 2x from Flash PROGMEM)
+inline void play_wifi_error_voice(uint8_t repeat_count = 2) {
+    if (!g_speaker_online || repeat_count == 0) return;
+    if (repeat_count > 3) repeat_count = 3;
+
+    Serial.printf("[AUDIO] Playing offline Wi-Fi error alert ('Loi ket noi Wi-Fi') x%u...\n", repeat_count);
+    if (!speaker_acquire()) return;
+
+    int16_t stereo_chunk[128 * 2];
+    for (uint8_t rep = 0; rep < repeat_count; rep++) {
+        // Safe breadboard/battery gain (3x, clamped +/-18000) keeps 3.3V/5V rail & OLED rock-solid
+        for (size_t i = 0; i < WIFI_ERR_VOICE_SAMPLE_COUNT; i += 128) {
+            size_t count = min((size_t)128, (size_t)(WIFI_ERR_VOICE_SAMPLE_COUNT - i));
+            for (size_t j = 0; j < count; j++) {
+                int32_t val = (int32_t)wifi_err_voice_pcm[i + j] * 3;
+                int16_t s = (int16_t)constrain(val, -18000, 18000);
+                stereo_chunk[j * 2]     = s;
+                stereo_chunk[j * 2 + 1] = s;
+            }
+            size_t written = 0;
+            i2s_write(I2S_NUM_1, stereo_chunk, count * 4, &written, pdMS_TO_TICKS(100));
+        }
+
+        if (rep + 1 < repeat_count) {
+            // Smooth continuous silence between the 2 announcements (no pop/re-lock needed!)
+            speaker_write_silence_ms(550);
+        }
+    }
+
+    speaker_release(160, 450);
+    enforce_hardware_shield();
+    Serial.println("[AUDIO] Offline Wi-Fi error alert finished.");
 }

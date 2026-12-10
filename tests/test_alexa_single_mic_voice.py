@@ -1,0 +1,249 @@
+"""
+======================================================================================
+  SMART DESK LAMP — SINGLE-MIC INMP441 & ALEXA-STYLE OFFLINE VOICE GUARD SUITE (SUITE 14)
+  Verifies:
+    1. Offline Wi-Fi error voice prompt ('Lỗi kết nối Wi-Fi') stored in Flash PROGMEM
+    2. Unlimited chunked UDP/Serial I2S playback (no 1-second 32KB cap) & echo self-mute
+    3. Alexa-style Wi-Fi disconnect reflex (5s drop / 10s boot debounce, 2x ONCE, QR suppress)
+    4. Embedded Web UI uses ONLY onboard INMP441 mic (zero browser/phone mic APIs) +
+       includes Assistant Reply card & flat-when-silent visualizer
+    5. PC Server (server/app.py) captures exclusively UDP 12345 INMP441 audio (no laptop mic),
+       parses Vietnamese lighting/sensor commands, and gates silent visualizer frames to 0.0
+======================================================================================
+"""
+
+import importlib.util
+import os
+import re
+import struct
+import unittest
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+
+def read_file(rel_path: str) -> str:
+    with open(os.path.join(PROJECT_ROOT, rel_path), "r", encoding="utf-8", errors="ignore") as f:
+        return f.read()
+
+
+def load_server_app():
+    spec = importlib.util.spec_from_file_location("smart_lamp_server_app", os.path.join(PROJECT_ROOT, "server", "app.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class WifiDisconnectAlertSim:
+    """Mirrors OfflineReflexEngine::updateWifiDisconnectAlert() in src/core/offline_reflex.h."""
+
+    def __init__(self, connected_at_boot: bool = True):
+        self.wifi_ever_connected = connected_at_boot
+        self.wifi_down_since_ms = 0 if connected_at_boot else 1
+        self.wifi_err_announced = False
+        self.alert_bursts = 0
+        self.reconnect_chimes = 0
+
+    def update(self, now_ms: int, wifi_down: bool, suppress_alert: bool = False):
+        if suppress_alert:
+            self.wifi_down_since_ms = 0
+            return
+
+        if not wifi_down:
+            self.wifi_ever_connected = True
+            self.wifi_down_since_ms = 0
+            if self.wifi_err_announced:
+                self.wifi_err_announced = False
+                self.reconnect_chimes += 1
+            return
+
+        if self.wifi_down_since_ms == 0:
+            self.wifi_down_since_ms = now_ms
+
+        debounce_ms = 5000 if self.wifi_ever_connected else 10000
+        if not self.wifi_err_announced and (now_ms - self.wifi_down_since_ms >= debounce_ms):
+            self.wifi_err_announced = True
+            self.alert_bursts += 1
+
+
+class TestWifiErrorVoiceProgmem(unittest.TestCase):
+    def test_progmem_header_format_and_budget(self):
+        src = read_file("src/wifi_error_voice_data.h")
+        self.assertIn("#define WIFI_ERR_VOICE_SAMPLE_RATE 16000", src)
+        m_cnt = re.search(r"#define\s+WIFI_ERR_VOICE_SAMPLE_COUNT\s+(\d+)", src)
+        self.assertIsNotNone(m_cnt, "Missing WIFI_ERR_VOICE_SAMPLE_COUNT")
+        cnt = int(m_cnt.group(1))
+        self.assertGreater(cnt, 8000, "Audio prompt too short (<0.5s)")
+        self.assertLess(cnt, 48000, "Audio prompt too large (>3.0s) for Flash budget")
+        self.assertRegex(
+            src,
+            r"const\s+int16_t\s+wifi_err_voice_pcm\s*\[WIFI_ERR_VOICE_SAMPLE_COUNT\]\s*PROGMEM",
+            "wifi_err_voice_pcm MUST reside in Flash PROGMEM (0 bytes DRAM)!",
+        )
+
+
+class TestEsp32ChunkedAudioAndEchoMute(unittest.TestCase):
+    def setUp(self):
+        self.audio_h = read_file("src/audio/audio_subsystem.h")
+        self.reflex_h = read_file("src/core/offline_reflex.h")
+
+    def test_unlimited_chunked_udp_streaming_without_1s_truncation(self):
+        self.assertIn("write_mono_pcm_chunk_to_i2s", self.audio_h)
+        # Ensure old 1-second truncation line is gone from stream_audio_from_udp
+        self.assertNotIn("uint32_t to_receive = min(total_bytes, (uint32_t)VOICE_RAM_BUFFER_MAX)", self.audio_h)
+        self.assertIn("VOICE_PREBUFFER_BYTES", self.audio_h)
+
+    def test_speaker_echo_self_mute_and_user_mute_guards(self):
+        self.assertIn("g_speaker_playing", self.audio_h)
+        self.assertIn("g_mic_mute_until_ms", self.audio_h)
+        self.assertIn("g_mic_user_muted", self.audio_h)
+        self.assertIn("play_wifi_error_voice", self.audio_h)
+        self.assertIn("enforce_hardware_shield()", self.audio_h)
+
+    def test_esp32s3_i2s_gdma_lockup_and_mck_pin_guards(self):
+        # Must explicitly set .mck_io_num = I2S_PIN_NO_CHANGE (prevents GPIO 0 MCLK hijack)
+        self.assertGreaterEqual(
+            self.audio_h.count(".mck_io_num = I2S_PIN_NO_CHANGE"),
+            3,
+            "All I2S pin configs (speaker & mic) must explicitly set .mck_io_num = I2S_PIN_NO_CHANGE!",
+        )
+        # Must NOT use buggy ESP-IDF 4.4 ESP32-S3 i2s_stop(I2S_NUM_1) -> use clean install/uninstall lifecycle
+        self.assertNotIn(
+            "i2s_stop(I2S_NUM_1)",
+            self.audio_h,
+            "Avoid i2s_stop(I2S_NUM_1) on ESP32-S3 IDF 4.4 (causes intermittent GDMA silent lockup)!",
+        )
+        self.assertIn("speaker_acquire()", self.audio_h)
+        self.assertIn("speaker_release(", self.audio_h)
+        self.assertIn("speaker_write_silence_ms(48)", self.audio_h)
+        # Ensure pop-free DMA zeroing precedes i2s_set_pin() and tail silence >= 128ms (> 96ms ring)
+        self.assertIn("max((uint32_t)128, tail_silence_ms)", self.audio_h)
+        idx_zero = self.audio_h.find("i2s_zero_dma_buffer(I2S_NUM_1);")
+        idx_pin = self.audio_h.find("i2s_set_pin(I2S_NUM_1, &pin_config);")
+        self.assertNotEqual(idx_zero, -1)
+        self.assertNotEqual(idx_pin, -1)
+        self.assertLess(idx_zero, idx_pin, "i2s_zero_dma_buffer() MUST run before i2s_set_pin() to prevent startup click!")
+
+    def test_offline_reflex_contains_wifi_disconnect_alert(self):
+        self.assertIn("updateWifiDisconnectAlert", self.reflex_h)
+        self.assertIn("play_wifi_error_voice(2)", self.reflex_h)
+        self.assertIn("5000UL", self.reflex_h)
+        self.assertIn("10000UL", self.reflex_h)
+
+
+class TestWifiDisconnectAlertBehavior(unittest.TestCase):
+    def test_drop_after_connected_debounces_5s_and_plays_once_until_recovery(self):
+        sim = WifiDisconnectAlertSim(connected_at_boot=True)
+        sim.update(1000, wifi_down=False)
+        self.assertEqual(sim.alert_bursts, 0)
+
+        # Wi-Fi drops at t=2000ms
+        sim.update(2000, wifi_down=True)
+        sim.update(5500, wifi_down=True)  # 3.5s -> no false trigger yet
+        self.assertEqual(sim.alert_bursts, 0)
+
+        # At t=7100ms (5.1s down) -> plays "Lỗi kết nối Wi-Fi" x2 ONCE
+        sim.update(7100, wifi_down=True)
+        self.assertEqual(sim.alert_bursts, 1)
+
+        # Stays down for 60s -> NEVER repeats/spams
+        sim.update(30000, wifi_down=True)
+        sim.update(67000, wifi_down=True)
+        self.assertEqual(sim.alert_bursts, 1)
+
+        # Wi-Fi recovers -> resets flag & plays gentle chime
+        sim.update(70000, wifi_down=False)
+        self.assertEqual(sim.reconnect_chimes, 1)
+        self.assertFalse(sim.wifi_err_announced)
+
+        # Second outage -> triggers cleanly again after 5s
+        sim.update(80000, wifi_down=True)
+        sim.update(85200, wifi_down=True)
+        self.assertEqual(sim.alert_bursts, 2)
+
+    def test_boot_without_wifi_debounces_10s_and_qr_screen_suppresses(self):
+        sim = WifiDisconnectAlertSim(connected_at_boot=False)
+        sim.update(5000, wifi_down=True)
+        self.assertEqual(sim.alert_bursts, 0, "Must wait 10s on cold boot before announcing Wi-Fi error")
+
+        # User opens QR screen to configure Wi-Fi -> suppressed cleanly
+        sim.update(12000, wifi_down=True, suppress_alert=True)
+        self.assertEqual(sim.alert_bursts, 0)
+
+        # User closes QR without Wi-Fi -> waits full 10s then announces once
+        sim.update(13000, wifi_down=True, suppress_alert=False)
+        sim.update(22000, wifi_down=True, suppress_alert=False)
+        self.assertEqual(sim.alert_bursts, 0)
+        sim.update(23500, wifi_down=True, suppress_alert=False)
+        self.assertEqual(sim.alert_bursts, 1)
+
+
+class TestSingleHardwareMicEmbeddedDashboard(unittest.TestCase):
+    def setUp(self):
+        self.web_h = read_file("src/embedded_web_server.h")
+
+    def test_no_browser_or_phone_microphone_apis_in_embedded_ui(self):
+        self.assertNotIn("getUserMedia", self.web_h, "Browser/phone microphone MUST be removed (INMP441 only)!")
+        self.assertNotIn("SpeechRecognition", self.web_h, "Browser Web Speech API MUST be removed (INMP441 only)!")
+        self.assertNotIn("webkitSpeechRecognition", self.web_h)
+
+    def test_assistant_reply_card_and_routes_present(self):
+        for el_id in ("reply-status-pill", "reply-user-cmd", "reply-answer-text", "reply-history-list"):
+            self.assertIn(f'id="{el_id}"', self.web_h)
+        self.assertIn('"/api/mic"', self.web_h)
+        self.assertIn('"/api/voice_event"', self.web_h)
+        self.assertIn('"/api/speaker/wifi_error"', self.web_h)
+
+
+class TestPcServerInmp441Pipeline(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = load_server_app()
+        cls.app_src = read_file("server/app.py")
+
+    def test_pc_server_uses_exclusively_udp_12345_no_laptop_mic(self):
+        self.assertEqual(self.app.UDP_AUDIO_PORT, 12345)
+        self.assertNotIn("sounddevice", self.app_src)
+        self.assertNotIn("pyaudio", self.app_src)
+        self.assertIn("udp_audio_receiver", self.app_src)
+
+    def test_silent_pcm_produces_flat_zero_visualizer(self):
+        # Quiet room noise (< 180 peak) must yield 100% flat zero waveform & zero spectrogram
+        quiet_pcm = struct.pack("<256h", *([25, -20] * 128))
+        peak, rms, wave_pts, spec_bins = self.app.compute_pcm_metrics(quiet_pcm)
+        self.assertLess(peak, 180)
+        self.assertTrue(all(v == 0.0 for v in wave_pts), "Idle waveform must be completely flat (0.0)!")
+        self.assertTrue(all(v == 0.0 for v in spec_bins), "Idle spectrogram must be completely silent (0.0)!")
+
+    def test_wake_word_and_vietnamese_command_engine(self):
+        has_wake, ww, rem = self.app.check_wake_word("Hey Shine, bật chế độ học bài")
+        self.assertTrue(has_wake)
+        self.assertEqual(ww, "hey shine")
+        self.assertEqual(rem, "bật chế độ học bài")
+
+        tel = {
+            "brightness": 50,
+            "cct": 4000,
+            "mode": 0,
+            "temperature": 28.5,
+            "humidity": 60.0,
+            "distance_cm": 42.0,
+            "session_sec": 900,
+            "battery_soc": 85,
+            "is_dc": True,
+            "is_charging": False,
+        }
+
+        res_study = self.app.interpret_vietnamese_command(rem, tel)
+        self.assertEqual(res_study["lamp_cmd"], (1, 80, 5000, 0))
+        self.assertIn("Học Tập", res_study["reply"])
+
+        res_temp = self.app.interpret_vietnamese_command("nhiệt độ phòng bao nhiêu", tel)
+        self.assertIsNone(res_temp["lamp_cmd"])
+        self.assertIn("28.5", res_temp["reply"])
+
+        res_pct = self.app.interpret_vietnamese_command("chỉnh độ sáng 65%", tel)
+        self.assertEqual(res_pct["lamp_cmd"], (1, 65, 4000, 5))
+
+
+if __name__ == "__main__":
+    unittest.main()
