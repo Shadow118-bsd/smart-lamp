@@ -129,6 +129,65 @@ class TestEsp32ChunkedAudioAndEchoMute(unittest.TestCase):
         self.assertIn("5000UL", self.reflex_h)
         self.assertIn("10000UL", self.reflex_h)
 
+    def test_anti_sag_voice_dsp_prevents_uvlo_and_clipping(self):
+        # Verify HPF + 4:1 soft-knee limiter exists and ceilings stay safely below MAX98357A breadboard UVLO
+        self.assertIn("struct SpeakerVoiceDsp", self.audio_h)
+        self.assertIn("VOICE_SOFT_LIMIT_KNEE", self.audio_h)
+        self.assertIn("VOICE_SOFT_LIMIT_CEIL", self.audio_h)
+
+        m_ceil = re.search(r"#define\s+VOICE_SOFT_LIMIT_CEIL\s+(\d+)", self.audio_h)
+        self.assertIsNotNone(m_ceil)
+        ceil_val = int(m_ceil.group(1))
+        self.assertLessEqual(ceil_val, 9500, "Voice ceiling must stay <= 9500 to prevent MAX98357A UVLO sag!")
+
+        # Must NOT multiply 9,175-peak wifi_err_voice_pcm or boot_voice_pcm by * 3 anymore
+        self.assertNotIn("wifi_err_voice_pcm[i + j] * 3", self.audio_h)
+        self.assertNotIn("boot_voice_pcm[i + j] * 3", self.audio_h)
+
+        # Must include extra silent lead-in before wifi error prompt (raw file starts at 32ms)
+        self.assertIn("speaker_write_silence_ms(100)", self.audio_h)
+
+        # Verify mathematical properties of SpeakerVoiceDsp on real PROGMEM waveforms
+        def sim_dsp(samples, gain_num, gain_den, knee=6200, ceil=ceil_val):
+            px = py = 0
+            out = []
+            for x in samples:
+                y = int((236 * (py + x - px)) / 256)
+                px, py = x, y
+                val = int((y * gain_num) / gain_den)
+                if val > knee:
+                    val = knee + int((val - knee) / 4)
+                    if val > ceil:
+                        val = ceil
+                elif val < -knee:
+                    val = -knee + int((val + knee) / 4)
+                    if val < -ceil:
+                        val = -ceil
+                out.append(val)
+            return out
+
+        for rel_path, gn, gd in [
+            ("src/boot_voice_data.h", 20, 10),
+            ("src/wifi_error_voice_data.h", 11, 10),
+        ]:
+            txt = read_file(rel_path)
+            m_arr = re.search(r"\{(.*?)\}", txt, re.S)
+            self.assertIsNotNone(m_arr)
+            raw = [int(v) for v in m_arr.group(1).split(",") if v.strip()]
+            proc = sim_dsp(raw, gn, gd)
+            peak = max(abs(v) for v in proc)
+            self.assertLessEqual(peak, ceil_val, f"{rel_path} peak {peak} exceeded safe UVLO ceiling {ceil_val}")
+            # Verify 100ms sliding RMS stays well below play_startup_chime() (~4596 RMS)
+            max_rms = 0.0
+            for i in range(0, len(proc), 1600):
+                seg = proc[i : i + 1600]
+                if seg:
+                    rms = (sum(v * v for v in seg) / len(seg)) ** 0.5
+                    if rms > max_rms:
+                        max_rms = rms
+            self.assertLess(max_rms, 4200.0, f"{rel_path} max 100ms RMS {max_rms:.0f} too high for breadboard rail!")
+            self.assertGreater(max_rms, 1800.0, f"{rel_path} max 100ms RMS {max_rms:.0f} too quiet!")
+
 
 class TestWifiDisconnectAlertBehavior(unittest.TestCase):
     def test_drop_after_connected_debounces_5s_and_plays_once_until_recovery(self):

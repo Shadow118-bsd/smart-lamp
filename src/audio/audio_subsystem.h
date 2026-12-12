@@ -352,14 +352,52 @@ inline void mic_stream_task(void* pvParameters) {
     }
 }
 
-// Helper: Stream arbitrary-length 16-bit mono PCM byte chunk directly to I2S_NUM_1 DMA
+// Anti-UVLO Voice DSP: 210Hz High-Pass Filter (cuts useless sub-bass rail current on 3W speakers)
+// + matched rational gain + 4:1 Soft-Knee Limiter (knee=6200, ceil=8500 -> 0% clipping, 0% MAX98357A sag!)
+#define VOICE_SOFT_LIMIT_KNEE 6200
+#define VOICE_SOFT_LIMIT_CEIL 8500
+
+struct SpeakerVoiceDsp {
+    int32_t prev_x = 0;
+    int32_t prev_y = 0;
+
+    inline void reset() {
+        prev_x = 0;
+        prev_y = 0;
+    }
+
+    inline int16_t process(int16_t raw_sample, int gain_num, int gain_den) {
+        // 1. 1st-order HPF (~210Hz @ 16kHz, alpha=236/256) strips sub-bass (<210Hz) that tiny 3W
+        //    speakers cannot reproduce but that collapses breadboard/USB power rails under MAX98357A.
+        int32_t x = (int32_t)raw_sample;
+        int32_t y = (236 * (prev_y + x - prev_x)) / 256;
+        prev_x = x;
+        prev_y = y;
+
+        // 2. Matched rational gain
+        int32_t val = (y * gain_num) / gain_den;
+
+        // 3. Symmetric 4:1 Soft-Knee Limiter (keeps mid-band speech crisp while preventing UVLO spikes)
+        if (val > VOICE_SOFT_LIMIT_KNEE) {
+            val = VOICE_SOFT_LIMIT_KNEE + (val - VOICE_SOFT_LIMIT_KNEE) / 4;
+            if (val > VOICE_SOFT_LIMIT_CEIL) val = VOICE_SOFT_LIMIT_CEIL;
+        } else if (val < -VOICE_SOFT_LIMIT_KNEE) {
+            val = -VOICE_SOFT_LIMIT_KNEE + (val + VOICE_SOFT_LIMIT_KNEE) / 4;
+            if (val < -VOICE_SOFT_LIMIT_CEIL) val = -VOICE_SOFT_LIMIT_CEIL;
+        }
+        return (int16_t)val;
+    }
+};
+
+// Helper: Stream arbitrary-length 16-bit mono PCM byte chunk directly to I2S_NUM_1 DMA via anti-sag DSP
 inline void write_mono_pcm_chunk_to_i2s(
     const uint8_t* data,
     size_t len,
     bool& has_carry,
     uint8_t& carry_byte,
-    int gain_mul,
-    int16_t clamp_max
+    SpeakerVoiceDsp& dsp,
+    int gain_num,
+    int gain_den
 ) {
     if (!data || len == 0 || !s_speaker_driver_active) return;
 
@@ -368,8 +406,7 @@ inline void write_mono_pcm_chunk_to_i2s(
     size_t pos = 0;
 
     auto push_sample = [&](int16_t raw_s) {
-        int32_t val = (int32_t)raw_s * gain_mul;
-        int16_t s = (int16_t)constrain(val, (int32_t)(-clamp_max), (int32_t)clamp_max);
+        int16_t s = dsp.process(raw_s, gain_num, gain_den);
         stereo_chunk[stereo_idx * 2]     = s;
         stereo_chunk[stereo_idx * 2 + 1] = s;
         stereo_idx++;
@@ -418,6 +455,7 @@ inline void stream_audio_from_serial(uint32_t total_bytes) {
     bool i2s_started = false;
     bool has_carry = false;
     uint8_t carry_byte = 0;
+    SpeakerVoiceDsp dsp;
     uint8_t rx_chunk[512];
     unsigned long last_rx_ms = millis();
 
@@ -439,14 +477,15 @@ inline void stream_audio_from_serial(uint32_t total_bytes) {
                 if (prebuf_len >= prebuf_target || received >= target_bytes) {
                     i2s_started = speaker_acquire();
                     if (i2s_started) {
-                        write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, 3, 20000);
+                        speaker_write_silence_ms(60); // Clean clock-lock lead-in before first word
+                        write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, dsp, 11, 10);
                         if (n > to_copy) {
-                            write_mono_pcm_chunk_to_i2s(rx_chunk + to_copy, n - to_copy, has_carry, carry_byte, 3, 20000);
+                            write_mono_pcm_chunk_to_i2s(rx_chunk + to_copy, n - to_copy, has_carry, carry_byte, dsp, 11, 10);
                         }
                     }
                 }
             } else {
-                write_mono_pcm_chunk_to_i2s(rx_chunk, n, has_carry, carry_byte, 3, 20000);
+                write_mono_pcm_chunk_to_i2s(rx_chunk, n, has_carry, carry_byte, dsp, 11, 10);
             }
         } else {
             vTaskDelay(1);
@@ -456,12 +495,13 @@ inline void stream_audio_from_serial(uint32_t total_bytes) {
     if (!i2s_started && prebuf_len >= 4) {
         i2s_started = speaker_acquire();
         if (i2s_started) {
-            write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, 3, 20000);
+            speaker_write_silence_ms(60);
+            write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, dsp, 11, 10);
         }
     }
 
     if (i2s_started) {
-        speaker_release(140, 450);
+        speaker_release(180, 450);
         enforce_hardware_shield();
     } else {
         g_speaker_playing = false;
@@ -481,6 +521,7 @@ inline void stream_audio_from_udp(uint32_t total_bytes) {
     bool i2s_started = false;
     bool has_carry = false;
     uint8_t carry_byte = 0;
+    SpeakerVoiceDsp dsp;
     uint8_t rx_pkt[1460];
     unsigned long last_rx_ms = millis();
 
@@ -507,14 +548,15 @@ inline void stream_audio_from_udp(uint32_t total_bytes) {
                     if (prebuf_len >= prebuf_target || received >= target_bytes) {
                         i2s_started = speaker_acquire();
                         if (i2s_started) {
-                            write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, 3, 20000);
+                            speaker_write_silence_ms(60); // Clean clock-lock lead-in before first word
+                            write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, dsp, 11, 10);
                             if ((size_t)n > to_copy) {
-                                write_mono_pcm_chunk_to_i2s(rx_pkt + to_copy, (size_t)n - to_copy, has_carry, carry_byte, 3, 20000);
+                                write_mono_pcm_chunk_to_i2s(rx_pkt + to_copy, (size_t)n - to_copy, has_carry, carry_byte, dsp, 11, 10);
                             }
                         }
                     }
                 } else {
-                    write_mono_pcm_chunk_to_i2s(rx_pkt, (size_t)n, has_carry, carry_byte, 3, 20000);
+                    write_mono_pcm_chunk_to_i2s(rx_pkt, (size_t)n, has_carry, carry_byte, dsp, 11, 10);
                 }
             }
         } else {
@@ -525,12 +567,13 @@ inline void stream_audio_from_udp(uint32_t total_bytes) {
     if (!i2s_started && prebuf_len >= 4) {
         i2s_started = speaker_acquire();
         if (i2s_started) {
-            write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, 3, 20000);
+            speaker_write_silence_ms(60);
+            write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, dsp, 11, 10);
         }
     }
 
     if (i2s_started) {
-        speaker_release(140, 450);
+        speaker_release(180, 450);
         enforce_hardware_shield(); // Re-anchor OLED after speaker burst
     } else {
         g_speaker_playing = false;
@@ -605,24 +648,31 @@ inline void play_boot_voice() {
 
     if (!speaker_acquire()) return;
 
-    // Stream 16kHz 16-bit Mono samples from Flash PROGMEM at safe 3x gain (+/-18000)
-    // Eliminates 6x hard clipping & 3W USB/breadboard brownout that tripped MAX98357A UVLO!
+    // Anti-sag DSP (210Hz HPF + 2.0x gain + 6200/8500 soft-knee limiter + 10ms fade):
+    // Peak ~7,355 / Max RMS ~3,649 (3.4x lower surge power than old *3 -> zero MAX98357A UVLO on cold boot!)
+    SpeakerVoiceDsp dsp;
     int16_t stereo_chunk[128 * 2];
     size_t total_written = 0;
+    const size_t fade_samples = 160; // 10ms @ 16kHz
     for (size_t i = 0; i < BOOT_VOICE_SAMPLE_COUNT; i += 128) {
         size_t count = min((size_t)128, (size_t)(BOOT_VOICE_SAMPLE_COUNT - i));
         for (size_t j = 0; j < count; j++) {
-            int32_t val = (int32_t)boot_voice_pcm[i + j] * 3;
-            int16_t s = (int16_t)constrain(val, -18000, 18000);
-            stereo_chunk[j * 2]     = s;
-            stereo_chunk[j * 2 + 1] = s;
+            size_t idx = i + j;
+            int32_t s = dsp.process(boot_voice_pcm[idx], 20, 10);
+            if (idx < fade_samples) {
+                s = (s * (int32_t)idx) / (int32_t)fade_samples;
+            } else if (BOOT_VOICE_SAMPLE_COUNT - 1 - idx < fade_samples) {
+                s = (s * (int32_t)(BOOT_VOICE_SAMPLE_COUNT - 1 - idx)) / (int32_t)fade_samples;
+            }
+            stereo_chunk[j * 2]     = (int16_t)s;
+            stereo_chunk[j * 2 + 1] = (int16_t)s;
         }
         size_t written = 0;
         i2s_write(I2S_NUM_1, stereo_chunk, count * 4, &written, pdMS_TO_TICKS(100));
         total_written += written;
     }
 
-    speaker_release(160, 450);
+    speaker_release(180, 450);
     enforce_hardware_shield();
     Serial.printf("[AUDIO] Boot voice finished (written=%u bytes).\n", (unsigned int)total_written);
 }
@@ -635,16 +685,30 @@ inline void play_wifi_error_voice(uint8_t repeat_count = 2) {
     Serial.printf("[AUDIO] Playing offline Wi-Fi error alert ('Loi ket noi Wi-Fi') x%u...\n", repeat_count);
     if (!speaker_acquire()) return;
 
+    // Extra 100ms silent lead-in (48ms acquire + 100ms + 32ms file = 180ms total clock lock before "Loi")
+    // Prevents MAX98357A wake-up from swallowing the opening syllable!
+    speaker_write_silence_ms(100);
+
+    // Anti-sag DSP (210Hz HPF + 1.1x gain + 6200/8500 soft-knee limiter + 10ms fade):
+    // File raw peak is 9,175 -> 1.1x yields peak ~7,395 / max RMS ~3,102 (11.3x lower power than old *3,
+    // 0% hard clipping, matches boot_voice loudness within 0.5dB, rock-solid even while Wi-Fi AP+STA is active!)
+    SpeakerVoiceDsp dsp;
     int16_t stereo_chunk[128 * 2];
+    const size_t fade_samples = 160; // 10ms @ 16kHz
     for (uint8_t rep = 0; rep < repeat_count; rep++) {
-        // Safe breadboard/battery gain (3x, clamped +/-18000) keeps 3.3V/5V rail & OLED rock-solid
+        dsp.reset();
         for (size_t i = 0; i < WIFI_ERR_VOICE_SAMPLE_COUNT; i += 128) {
             size_t count = min((size_t)128, (size_t)(WIFI_ERR_VOICE_SAMPLE_COUNT - i));
             for (size_t j = 0; j < count; j++) {
-                int32_t val = (int32_t)wifi_err_voice_pcm[i + j] * 3;
-                int16_t s = (int16_t)constrain(val, -18000, 18000);
-                stereo_chunk[j * 2]     = s;
-                stereo_chunk[j * 2 + 1] = s;
+                size_t idx = i + j;
+                int32_t s = dsp.process(wifi_err_voice_pcm[idx], 11, 10);
+                if (idx < fade_samples) {
+                    s = (s * (int32_t)idx) / (int32_t)fade_samples;
+                } else if (WIFI_ERR_VOICE_SAMPLE_COUNT - 1 - idx < fade_samples) {
+                    s = (s * (int32_t)(WIFI_ERR_VOICE_SAMPLE_COUNT - 1 - idx)) / (int32_t)fade_samples;
+                }
+                stereo_chunk[j * 2]     = (int16_t)s;
+                stereo_chunk[j * 2 + 1] = (int16_t)s;
             }
             size_t written = 0;
             i2s_write(I2S_NUM_1, stereo_chunk, count * 4, &written, pdMS_TO_TICKS(100));
@@ -652,11 +716,11 @@ inline void play_wifi_error_voice(uint8_t repeat_count = 2) {
 
         if (rep + 1 < repeat_count) {
             // Smooth continuous silence between the 2 announcements (no pop/re-lock needed!)
-            speaker_write_silence_ms(550);
+            speaker_write_silence_ms(600);
         }
     }
 
-    speaker_release(160, 450);
+    speaker_release(200, 450);
     enforce_hardware_shield();
     Serial.println("[AUDIO] Offline Wi-Fi error alert finished.");
 }

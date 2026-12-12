@@ -230,7 +230,7 @@ void setup() {
     //    (Speaker amp finishes & auto-shuts down BEFORE Wi-Fi RF calibration starts -> clean 3.3V rail!)
     init_i2s_speaker();
     play_startup_chime(); // Startup chime
-    delay(150);
+    delay(250);           // Let USB/breadboard power rail & MAX98357A capacitors recharge 100% before voice
     play_boot_voice();    // AI Voice: "Chào bạn, Tôi là trợ lý đèn thông minh"
 
     // 6. Initialize INMP441 I2S Microphone (WS=GPIO 4, SCK=GPIO 5, SD=GPIO 6 on I2S_NUM_0)
