@@ -43,13 +43,14 @@ static const char CAPTIVE_PORTAL_HTML[] PROGMEM = R"rawhtml(
 <html lang="vi">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Cài Đặt Wi-Fi — Đèn Bàn Thông Minh</title>
     <style>
-        :root { --bg: #0b0f19; --card: rgba(255,255,255,0.06); --border: rgba(255,255,255,0.12); --primary: #38bdf8; --text: #f8fafc; --muted: #94a3b8; --success: #34d399; --danger: #f87171; }
+        :root { --bg: #0b0f19; --card: rgba(15, 23, 42, 0.94); --border: rgba(255,255,255,0.12); --primary: #38bdf8; --text: #f8fafc; --muted: #94a3b8; --success: #34d399; --danger: #f87171; }
         * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; padding: 20px 16px; display: flex; justify-content: center; align-items: center; }
-        .box { width: 100%; max-width: 420px; background: var(--card); border: 1px solid var(--border); border-radius: 20px; padding: 24px; backdrop-filter: blur(16px); box-shadow: 0 12px 40px rgba(0,0,0,0.5); }
+        html { height: auto; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); min-height: 100%; padding: 20px 16px; overflow-wrap: break-word; touch-action: pan-y; -webkit-overflow-scrolling: touch; }
+        .box { width: 100%; max-width: 420px; margin: 12px auto; background: var(--card); border: 1px solid var(--border); border-radius: 20px; padding: 24px; box-shadow: 0 12px 40px rgba(0,0,0,0.5); touch-action: pan-y; }
         .logo { font-size: 28px; text-align: center; margin-bottom: 6px; }
         h1 { font-size: 19px; text-align: center; font-weight: 800; letter-spacing: 0.5px; margin-bottom: 4px; }
         .sub { font-size: 12px; text-align: center; color: var(--muted); margin-bottom: 20px; }

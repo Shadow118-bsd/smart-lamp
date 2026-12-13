@@ -50,6 +50,7 @@ extern volatile int32_t g_mic_max_raw;
 #define VOICE_PREBUFFER_BYTES 4096 // ~128ms @ 16kHz 16-bit mono absorbs Wi-Fi jitter cleanly
 static uint8_t s_voice_ram_buffer[VOICE_RAM_BUFFER_MAX];
 static bool s_speaker_driver_active = false;
+static volatile bool s_mic_diag_busy = false;
 
 inline void speaker_park_pins_low() {
     // Hold I2S TX lines cleanly LOW while idle so MAX98357A stays in zero-noise auto-shutdown
@@ -179,15 +180,15 @@ inline void init_i2s_speaker() {
 }
 
 inline void init_i2s_microphone() {
-    Serial.println("[INMP441] Initializing I2S Microphone (WS=4, SCK=5, SD=6 on I2S_NUM_0)...");
+    Serial.println("[INMP441] Initializing I2S Microphone (WS=4, SCK=5, SD=6 on I2S_NUM_0, Stereo Auto-L/R)...");
     i2s_config_t mic_config = {
         .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
         .sample_rate = 16000,
         .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT, // Critical: INMP441 transmits 24-bit in 32-bit slot
-        .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,  // L/R tied to GND
+        .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT, // Dual-slot capture auto-selects L or R (immune to IDF 4.4 slot flip & L/R pin wiring!)
         .communication_format = I2S_COMM_FORMAT_STAND_I2S,
         .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-        .dma_buf_count = 8,
+        .dma_buf_count = 6,
         .dma_buf_len = 256,
         .use_apll = false,
         .tx_desc_auto_clear = false,
@@ -205,16 +206,18 @@ inline void init_i2s_microphone() {
     esp_err_t err = i2s_driver_install(I2S_NUM_0, &mic_config, 0, NULL);
     if (err == ESP_OK) {
         i2s_set_pin(I2S_NUM_0, &pin_config);
+        gpio_set_drive_capability((gpio_num_t)PIN_MIC_SCK, GPIO_DRIVE_CAP_2);
+        gpio_set_drive_capability((gpio_num_t)PIN_MIC_WS, GPIO_DRIVE_CAP_2);
         i2s_zero_dma_buffer(I2S_NUM_0);
         g_mic_online = true;
-        Serial.println("[INMP441] I2S Microphone ONLINE (32-bit DMA Capture)!");
+        Serial.println("[INMP441] I2S Microphone ONLINE (32-bit Stereo Auto-L/R DMA Capture)!");
     } else {
         Serial.printf("[INMP441] I2S Driver install failed: %d\n", err);
     }
 }
 
 inline void mic_stream_task(void* pvParameters) {
-    static int32_t raw_buffer[256];
+    static int32_t raw_buffer[512]; // 256 stereo 32-bit frames (slot0 + slot1) = 16ms @ 16kHz
     static int16_t pcm_buffer[256];
     int32_t dc_offset = 0;
     int16_t med_prev1 = 0;
@@ -226,8 +229,8 @@ inline void mic_stream_task(void* pvParameters) {
     unsigned long voice_hangover_until_ms = 0;
 
     while (1) {
-        if (!g_mic_online) {
-            vTaskDelay(pdMS_TO_TICKS(500));
+        if (!g_mic_online || s_mic_diag_busy) {
+            vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
 
@@ -254,14 +257,33 @@ inline void mic_stream_task(void* pvParameters) {
                 continue;
             }
 
-            size_t samples = bytes_read / 4;
+            size_t frames = bytes_read / 8; // Each stereo frame = 2 x int32_t (8 bytes)
+            if (frames > 256) frames = 256;
+
+            // Auto-detect which I2S slot carries INMP441 data (works for L/R=GND, L/R=3.3V & IDF 4.4 slot order)
+            int32_t ml = 0;
+            int32_t mr = 0;
+            for (size_t i = 0; i < frames; i++) {
+                int32_t al = abs(raw_buffer[i * 2]);
+                int32_t ar = abs(raw_buffer[i * 2 + 1]);
+                if (al > ml) ml = al;
+                if (ar > mr) mr = ar;
+            }
+            bool use_slot1 = (mr > ml && mr > 0);
+            g_mic_max_l = ml;
+            g_mic_max_r = mr;
+            g_mic_s0 = raw_buffer[0];
+            g_mic_s1 = raw_buffer[1];
+            g_mic_max_raw = max(ml, mr);
+
             int16_t max_peak = 0;
             uint32_t sum_abs = 0;
             size_t count_above_thresh = 0;
 
-            for (size_t i = 0; i < samples; i++) {
-                // 1. INMP441 24-bit audio in 32-bit I2S slot:
-                int32_t s24 = raw_buffer[i] >> 8;
+            for (size_t i = 0; i < frames; i++) {
+                // 1. INMP441 24-bit audio in 32-bit I2S slot (from auto-detected active slot):
+                int32_t raw_slot = use_slot1 ? raw_buffer[i * 2 + 1] : raw_buffer[i * 2];
+                int32_t s24 = raw_slot >> 8;
 
                 // 2. DC Blocking Filter (alpha ~ 0.992) to eliminate static DC bias
                 dc_offset = (int32_t)((dc_offset * 127 + s24) / 128);
@@ -302,17 +324,10 @@ inline void mic_stream_task(void* pvParameters) {
                 if (abs_s >= 250) count_above_thresh++;
             }
 
-            int32_t mr = 0;
-            for (size_t i = 0; i < samples; i++) {
-                if (abs(raw_buffer[i]) > mr) mr = abs(raw_buffer[i]);
-            }
-            g_mic_s0 = raw_buffer[0];
-            g_mic_s1 = raw_buffer[1];
-            g_mic_max_raw = mr;
             g_mic_last_peak = max_peak;
 
             // Multi-sample Acoustic VAD
-            uint32_t mae = (samples > 0) ? (sum_abs / samples) : 0;
+            uint32_t mae = (frames > 0) ? (sum_abs / frames) : 0;
             g_mic_last_mae = (uint16_t)min((uint32_t)65535, mae);
             bool is_voice_frame = (max_peak >= 320 && mae >= 45 && count_above_thresh >= 8);
             if (is_voice_frame) {
@@ -321,7 +336,7 @@ inline void mic_stream_task(void* pvParameters) {
             g_mic_voice_active = (now < voice_hangover_until_ms);
 
             // Stream PCM audio chunk over Wi-Fi UDP (12345) exclusively from onboard INMP441
-            for (size_t s = 0; s < samples && tx_count < 512; s++) {
+            for (size_t s = 0; s < frames && tx_count < 512; s++) {
                 tx_buffer[tx_count++] = pcm_buffer[s];
             }
 
@@ -723,4 +738,128 @@ inline void play_wifi_error_voice(uint8_t repeat_count = 2) {
     speaker_release(200, 450);
     enforce_hardware_shield();
     Serial.println("[AUDIO] Offline Wi-Fi error alert finished.");
+}
+
+// On-demand hardware diagnostic for INMP441 (triggered only via Serial command 'DIAG_MIC'):
+// 1. Probes electrical pull-up / pull-down state of WS(4), SCK(5), SD(6) to detect shorts vs open wires
+// 2. Tests normal (WS=4, SCK=5) and swapped (WS=5, SCK=4) I2S clock pins with SD pull-up litmus test
+// 3. Cleanly restores standard I2S_NUM_0 driver afterward
+inline void diagnose_mic_hardware() {
+    Serial.println("[MIC_DIAG] Starting deep 5-mode INMP441 silicon & config probe...");
+    s_mic_diag_busy = true;
+    vTaskDelay(pdMS_TO_TICKS(160)); // Wait for active i2s_read(100ms) in mic_stream_task to pause cleanly
+
+    if (g_mic_online) {
+        i2s_driver_uninstall(I2S_NUM_0);
+        g_mic_online = false;
+    }
+
+    auto probe_pin = [](int pin, int& pu, int& pd) {
+        pinMode(pin, INPUT_PULLUP);
+        delayMicroseconds(300);
+        pu = digitalRead(pin);
+        pinMode(pin, INPUT_PULLDOWN);
+        delayMicroseconds(300);
+        pd = digitalRead(pin);
+    };
+
+    int ws_pu = 0, ws_pd = 0, sck_pu = 0, sck_pd = 0, sd_pu = 0, sd_pd = 0;
+    probe_pin(PIN_MIC_WS, ws_pu, ws_pd);
+    probe_pin(PIN_MIC_SCK, sck_pu, sck_pd);
+    probe_pin(PIN_MIC_SD, sd_pu, sd_pd);
+    Serial.printf("[MIC_DIAG] Electrical (PU/PD): WS(GPIO%d)=%d/%d | SCK(GPIO%d)=%d/%d | SD(GPIO%d)=%d/%d\n",
+                  PIN_MIC_WS, ws_pu, ws_pd, PIN_MIC_SCK, sck_pu, sck_pd, PIN_MIC_SD, sd_pu, sd_pd);
+
+    auto test_mode = [](const char* label, uint32_t rate, i2s_channel_fmt_t ch_fmt,
+                        i2s_comm_format_t comm_fmt, bool sd_pullup, uint32_t warmup_ms) {
+        i2s_config_t cfg = {
+            .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
+            .sample_rate = rate,
+            .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
+            .channel_format = ch_fmt,
+            .communication_format = comm_fmt,
+            .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+            .dma_buf_count = 6,
+            .dma_buf_len = 256,
+            .use_apll = false,
+            .tx_desc_auto_clear = false,
+            .fixed_mclk = 0,
+            .mclk_multiple = I2S_MCLK_MULTIPLE_DEFAULT,
+            .bits_per_chan = I2S_BITS_PER_CHAN_DEFAULT
+        };
+        i2s_pin_config_t pins = {
+            .mck_io_num = I2S_PIN_NO_CHANGE,
+            .bck_io_num = PIN_MIC_SCK,
+            .ws_io_num = PIN_MIC_WS,
+            .data_out_num = I2S_PIN_NO_CHANGE,
+            .data_in_num = PIN_MIC_SD
+        };
+        if (i2s_driver_install(I2S_NUM_0, &cfg, 0, NULL) != ESP_OK) {
+            Serial.printf("[MIC_DIAG] %s: install failed\n", label);
+            return;
+        }
+        i2s_set_pin(I2S_NUM_0, &pins);
+        gpio_set_drive_capability((gpio_num_t)PIN_MIC_SCK, GPIO_DRIVE_CAP_2);
+        gpio_set_drive_capability((gpio_num_t)PIN_MIC_WS, GPIO_DRIVE_CAP_2);
+        gpio_set_pull_mode((gpio_num_t)PIN_MIC_SD, sd_pullup ? GPIO_PULLUP_ONLY : GPIO_PULLDOWN_ONLY);
+        i2s_zero_dma_buffer(I2S_NUM_0);
+
+        // Drain DMA continuously during warmup (> 2^18 SCK startup mute cycles!)
+        int32_t buf[256];
+        size_t br = 0;
+        unsigned long t0 = millis();
+        while (millis() - t0 < warmup_ms) {
+            i2s_read(I2S_NUM_0, buf, sizeof(buf), &br, pdMS_TO_TICKS(50));
+        }
+
+        uint32_t total_words = 0;
+        uint32_t nonzero_24bit = 0;
+        int32_t max_abs24 = 0;
+        uint32_t h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+        for (int b = 0; b < 6; b++) {
+            br = 0;
+            if (i2s_read(I2S_NUM_0, buf, sizeof(buf), &br, pdMS_TO_TICKS(100)) == ESP_OK && br >= 16) {
+                size_t words = br / 4;
+                if (b == 0) {
+                    h0 = (uint32_t)buf[0];
+                    h1 = (uint32_t)buf[1];
+                    h2 = (uint32_t)buf[2];
+                    h3 = (uint32_t)buf[3];
+                }
+                for (size_t i = 0; i < words; i++) {
+                    // For stereo mode, skip odd (Right) slots when checking Left 24-bit payload
+                    if (ch_fmt == I2S_CHANNEL_FMT_RIGHT_LEFT && (i & 1)) continue;
+                    int32_t s24 = buf[i] >> 8;
+                    int32_t a24 = abs(s24);
+                    if (s24 != 0 && s24 != -1) nonzero_24bit++;
+                    if (a24 > max_abs24 && s24 != -1) max_abs24 = a24;
+                    total_words++;
+                }
+            }
+        }
+        Serial.printf("[MIC_DIAG] %-16s (%uHz,PU=%d): words=%u, nz24=%u, max24=%ld | hex=[%08X %08X %08X %08X]\n",
+                      label, (unsigned)rate, sd_pullup ? 1 : 0,
+                      (unsigned)total_words, (unsigned)nonzero_24bit, (long)max_abs24,
+                      (unsigned)h0, (unsigned)h1, (unsigned)h2, (unsigned)h3);
+        i2s_driver_uninstall(I2S_NUM_0);
+    };
+
+    // 1. Exact Phúc config (16kHz, ONLY_LEFT, STAND_I2S, 380ms > 256ms startup mute)
+    test_mode("16K_LEFT_PD",    16000, I2S_CHANNEL_FMT_ONLY_LEFT,  I2S_COMM_FORMAT_STAND_I2S, false, 380);
+    test_mode("16K_LEFT_PU",    16000, I2S_CHANNEL_FMT_ONLY_LEFT,  I2S_COMM_FORMAT_STAND_I2S, true,  380);
+    // 2. Exact Phúc CPU clock (240MHz, 16kHz, ONLY_LEFT, 380ms)
+    setCpuFrequencyMhz(240);
+    test_mode("240M_16K_L_PU",  16000, I2S_CHANNEL_FMT_ONLY_LEFT,  I2S_COMM_FORMAT_STAND_I2S, true,  380);
+    setCpuFrequencyMhz(160);
+    // 3. Datasheet typical clock (48kHz -> 3.072MHz SCK, 200ms > 85ms startup mute)
+    test_mode("48K_STEREO_PU",  48000, I2S_CHANNEL_FMT_RIGHT_LEFT, I2S_COMM_FORMAT_STAND_I2S, true,  200);
+    // 4. Right channel check & MSB format check
+    test_mode("16K_RIGHT_PU",   16000, I2S_CHANNEL_FMT_ONLY_RIGHT, I2S_COMM_FORMAT_STAND_I2S, true,  380);
+    test_mode("16K_MSB_PU",     16000, I2S_CHANNEL_FMT_RIGHT_LEFT, I2S_COMM_FORMAT_STAND_MSB, true,  380);
+
+    // Cleanly restore default pull-down on SD and restart normal I2S_NUM_0
+    gpio_set_pull_mode((gpio_num_t)PIN_MIC_SD, GPIO_PULLDOWN_ONLY);
+    init_i2s_microphone();
+    s_mic_diag_busy = false;
+    Serial.println("[MIC_DIAG] Deep probe complete, normal I2S_NUM_0 restored.");
 }

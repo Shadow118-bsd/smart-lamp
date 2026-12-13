@@ -140,8 +140,12 @@ void handle_serial_char(char c) {
             } else if (cmd == "PLAY_WIFI_ERR" || cmd == "TEST_WIFI_ERR") {
                 play_wifi_error_voice(2);
             } else if (cmd == "CHECK_MIC") {
-                Serial.printf("[MIC_CHECK] res=%d, bytes=%u, peak=%d, max_raw=%ld, s0=%ld, s1=%ld\n",
-                              g_mic_last_res, g_mic_last_bytes_read, (int)g_mic_last_peak, (long)g_mic_max_raw, (long)g_mic_s0, (long)g_mic_s1);
+                Serial.printf("[MIC_CHECK] res=%d, bytes=%u, peak=%d, max_raw=%ld (L=%ld, R=%ld), s0=%ld, s1=%ld\n",
+                              g_mic_last_res, g_mic_last_bytes_read, (int)g_mic_last_peak,
+                              (long)g_mic_max_raw, (long)g_mic_max_l, (long)g_mic_max_r,
+                              (long)g_mic_s0, (long)g_mic_s1);
+            } else if (cmd == "DIAG_MIC") {
+                diagnose_mic_hardware();
             } else if (cmd == "[RESET_OLED]" || cmd == "RESET_OLED" || cmd == "REINIT_OLED") {
                 init_oled_display();
                 Serial.println(F("[OLED] Re-initialized SSD1306 via command."));

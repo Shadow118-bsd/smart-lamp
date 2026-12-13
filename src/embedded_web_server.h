@@ -45,12 +45,12 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
 <html lang="vi">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Đèn Bàn Thông Minh</title>
     <style>
         :root {
             --bg: #0b0f19;
-            --card-bg: rgba(255, 255, 255, 0.04);
+            --card-bg: rgba(15, 23, 42, 0.92);
             --card-border: rgba(255, 255, 255, 0.08);
             --primary: #38bdf8;
             --primary-glow: rgba(56, 189, 248, 0.25);
@@ -62,18 +62,26 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
             --text-muted: #94a3b8;
         }
         * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+        html {
+            height: auto;
+            overflow-y: auto;
+            -webkit-overflow-scrolling: touch;
+            scroll-behavior: auto;
+        }
         body {
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
             background: var(--bg);
             color: var(--text-main);
-            min-height: 100vh;
+            min-height: 100%;
             padding: 16px;
-            display: flex;
-            justify-content: center;
+            overflow-wrap: break-word;
+            touch-action: pan-y;
+            -webkit-overflow-scrolling: touch;
         }
         .container {
             width: 100%;
             max-width: 560px;
+            margin: 0 auto;
             display: flex;
             flex-direction: column;
             gap: 16px;
@@ -82,11 +90,12 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
             display: flex;
             justify-content: space-between;
             align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
             padding: 12px 16px;
             background: var(--card-bg);
             border: 1px solid var(--card-border);
             border-radius: 16px;
-            backdrop-filter: blur(12px);
         }
         .header h1 {
             font-size: 17px;
@@ -123,7 +132,16 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
             border: 1px solid var(--card-border);
             border-radius: 20px;
             padding: 18px;
-            backdrop-filter: blur(16px);
+            touch-action: pan-y;
+        }
+        .heavy-vis-card {
+            content-visibility: auto;
+            contain-intrinsic-size: auto none auto 380px;
+        }
+        @supports not (content-visibility: auto) {
+            .heavy-vis-card {
+                contain: layout style paint;
+            }
         }
         .card-title {
             font-size: 13px;
@@ -337,8 +355,8 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
         .tag-wave { background: rgba(56, 189, 248, 0.12); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.3); }
         .tag-spec { background: rgba(192, 132, 252, 0.12); color: #c084fc; border: 1px solid rgba(192, 132, 252, 0.3); }
 
-        #waveform { width: 100%; height: 70px; display: block; background: transparent; }
-        #spectrogram { width: 100%; height: 110px; display: block; background: #020617; }
+        #waveform { width: 100%; height: 70px; display: block; background: transparent; touch-action: pan-y; }
+        #spectrogram { width: 100%; height: 110px; display: block; background: #020617; touch-action: pan-y; }
 
         .spectrogram-wrap { position: relative; width: 100%; height: 110px; }
         .spectrogram-axis { position: absolute; right: 8px; top: 0; bottom: 0; display: flex; flex-direction: column; justify-content: space-between; pointer-events: none; font-size: 9px; font-family: 'Consolas', monospace; font-weight: 600; color: #64748b; text-align: right; z-index: 2; padding: 4px 0; }
@@ -575,7 +593,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
         </div>
 
         <!-- Chẩn Đoán Micro: Sóng Âm Thanh (Oscilloscope) & Phổ Đồ (Spectrogram FFT) -->
-        <div class="card" style="border-color: rgba(56, 189, 248, 0.35);">
+        <div class="card heavy-vis-card" id="vis-card" style="border-color: rgba(56, 189, 248, 0.35);">
             <div class="card-title">
                 <span>Chẩn Đoán Micro &amp; Bản Phổ Âm Thanh</span>
                 <span style="font-size: 11px; color: var(--primary); font-weight: 700;">INMP441 LIVE</span>
@@ -953,8 +971,11 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
             `).join('');
         }
 
-        // Live Fast Data Polling (Single Hardware Source from ESP32)
+        // Live Fast Data Polling (Single Hardware Source from ESP32, in-flight guarded for smooth mobile scroll)
+        let g_fetch_in_flight = false;
         async function fetchSensorData() {
+            if (g_fetch_in_flight) return;
+            g_fetch_in_flight = true;
             try {
                 const res = await fetch('/api/data');
                 if (!res.ok) return;
@@ -1018,6 +1039,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
                 g_esp_mic_muted = !!d.mic_muted;
                 g_esp_mic_voice = !!d.mic_voice;
                 updateVoiceStatusUI();
+                if (typeof syncVisualizerState === 'function') syncVisualizerState();
 
                 // Sync Latest Assistant Reply pushed from PC Server
                 if (d.voice_seq !== undefined && d.voice_seq > g_last_voice_seq) {
@@ -1064,11 +1086,13 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
 
             } catch (e) {
                 // Ignore transient network hiccups
+            } finally {
+                g_fetch_in_flight = false;
             }
         }
 
         fetchSensorData();
-        setInterval(fetchSensorData, 450);
+        setInterval(fetchSensorData, 600);
 
         // =====================================================================
         // REAL-TIME AUDIO VISUALIZER (ONBOARD INMP441 ONLY — FLAT SILENT IDLE)
@@ -1177,59 +1201,137 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(
             waveCtx.shadowBlur = 0;
         }
 
+        let g_vis_raf_id = null;
+        let g_vis_visible = true;
+        let g_vis_idle_rendered = false;
+        let g_last_peak_txt = '';
+        let g_last_vad_key = '';
+        let g_last_vu_pct = -1;
+
+        function updateMicMeterDom(activePeak, peakPct, isVoice) {
+            if (peakPct !== g_last_vu_pct) {
+                g_last_vu_pct = peakPct;
+                const vuBar = document.getElementById('mic-vu-bar');
+                if (vuBar) vuBar.style.width = peakPct + '%';
+            }
+
+            const peakTxt = `${peakPct}% (INMP441 Peak: ${activePeak})`;
+            if (peakTxt !== g_last_peak_txt) {
+                g_last_peak_txt = peakTxt;
+                const peakEl = document.getElementById('vis-mic-peak');
+                if (peakEl) {
+                    peakEl.innerText = peakTxt;
+                    peakEl.style.color = isVoice ? '#38bdf8' : '#94a3b8';
+                }
+            }
+
+            const vadKey = g_esp_mic_muted ? 'muted' : (isVoice ? 'voice' : 'idle');
+            if (vadKey !== g_last_vad_key) {
+                g_last_vad_key = vadKey;
+                const vadEl = document.getElementById('mic-vad-status');
+                if (vadEl) {
+                    if (vadKey === 'muted') {
+                        vadEl.innerHTML = '<span style="color: #94a3b8;">Micro INMP441 trên đèn đang tạm tắt</span>';
+                    } else if (vadKey === 'voice') {
+                        vadEl.innerHTML = '<span style="color: #38bdf8; font-weight: 700;">ĐANG BẮT TIẾNG NÓI TỪ MIC ĐÈN</span>';
+                    } else {
+                        vadEl.innerHTML = '<span style="color: #94a3b8;">Yên tĩnh — Chờ giọng nói từ Mic đèn...</span>';
+                    }
+                }
+            }
+        }
+
+        function stopVisualizerLoop() {
+            if (g_vis_raf_id !== null) {
+                cancelAnimationFrame(g_vis_raf_id);
+                g_vis_raf_id = null;
+            }
+        }
+
+        function renderSilentVisualizerOnce() {
+            if (g_vis_idle_rendered) return;
+            g_vis_idle_rendered = true;
+            drawWaveformAnimation([], false, false);
+            if (specCanvas && specCtx) {
+                specCtx.fillStyle = '#020617';
+                specCtx.fillRect(0, 0, specCanvas.width, specCanvas.height);
+            }
+        }
+
         function runVisualizerFrame() {
-            requestAnimationFrame(runVisualizerFrame);
+            g_vis_raf_id = null;
+            if (!g_vis_visible) return;
 
             // Strictly driven by onboard ESP32 INMP441 telemetry (zero browser mic, zero fake idle animation)
             const activePeak = (g_esp_mic_online && !g_esp_mic_muted) ? g_esp_mic_peak : 0;
             const hasSignal = (activePeak >= 180) || (g_esp_mic_online && !g_esp_mic_muted && g_esp_mic_voice && activePeak >= 100);
             const isVoice = g_esp_mic_online && !g_esp_mic_muted && (g_esp_mic_voice || activePeak >= 320);
 
-            let samples = [];
-            let bins = [];
-            let peakPct = 0;
-
-            if (hasSignal) {
-                const nowT = Date.now() * 0.004;
-                const norm = Math.min(1.0, activePeak / 2000.0);
-                peakPct = Math.min(100, Math.round(norm * 100));
-                for (let i = 0; i < 64; i++) {
-                    const env = Math.sin((i / 63) * Math.PI);
-                    const s = norm * env * (0.65 * Math.sin(i * 0.42 + nowT * 4.5) + 0.35 * Math.sin(i * 0.95 + nowT * 9.0));
-                    samples.push(s);
-                }
-                for (let i = 0; i < 32; i++) {
-                    const vocalBand = (i >= 1 && i <= 14) ? (0.9 - Math.abs(i - 6) * 0.06) : 0.05;
-                    const b = norm * vocalBand * (0.65 + 0.35 * Math.sin(nowT * 3.5 + i));
-                    bins.push(Math.min(1.0, Math.max(0.0, b)));
-                }
+            if (!hasSignal) {
+                updateMicMeterDom(activePeak, 0, false);
+                renderSilentVisualizerOnce();
+                return; // Pause rAF completely while silent so mobile touch scrolling stays 100% fluid!
             }
 
-            drawWaveformAnimation(samples, isVoice, hasSignal);
-            pushSpectrogramFrame(bins, hasSignal);
-
-            const vuBar = document.getElementById('mic-vu-bar');
-            if (vuBar) vuBar.style.width = peakPct + '%';
-
-            const peakEl = document.getElementById('vis-mic-peak');
-            if (peakEl) {
-                peakEl.innerText = `${peakPct}% (INMP441 Peak: ${activePeak})`;
-                peakEl.style.color = isVoice ? '#38bdf8' : '#94a3b8';
+            g_vis_idle_rendered = false;
+            const nowT = Date.now() * 0.004;
+            const norm = Math.min(1.0, activePeak / 2000.0);
+            const peakPct = Math.min(100, Math.round(norm * 100));
+            const samples = [];
+            const bins = [];
+            for (let i = 0; i < 64; i++) {
+                const env = Math.sin((i / 63) * Math.PI);
+                samples.push(norm * env * (0.65 * Math.sin(i * 0.42 + nowT * 4.5) + 0.35 * Math.sin(i * 0.95 + nowT * 9.0)));
+            }
+            for (let i = 0; i < 32; i++) {
+                const vocalBand = (i >= 1 && i <= 14) ? (0.9 - Math.abs(i - 6) * 0.06) : 0.05;
+                bins.push(Math.min(1.0, Math.max(0.0, norm * vocalBand * (0.65 + 0.35 * Math.sin(nowT * 3.5 + i)))));
             }
 
-            const vadEl = document.getElementById('mic-vad-status');
-            if (vadEl) {
-                if (g_esp_mic_muted) {
-                    vadEl.innerHTML = '<span style="color: #94a3b8;">Micro INMP441 trên đèn đang tạm tắt</span>';
-                } else if (isVoice) {
-                    vadEl.innerHTML = '<span style="color: #38bdf8; font-weight: 700;">ĐANG BẮT TIẾNG NÓI TỪ MIC ĐÈN</span>';
-                } else {
-                    vadEl.innerHTML = '<span style="color: #94a3b8;">Yên tĩnh — Chờ giọng nói từ Mic đèn...</span>';
-                }
+            drawWaveformAnimation(samples, isVoice, true);
+            pushSpectrogramFrame(bins, true);
+            updateMicMeterDom(activePeak, peakPct, isVoice);
+
+            g_vis_raf_id = requestAnimationFrame(runVisualizerFrame);
+        }
+
+        function syncVisualizerState() {
+            const activePeak = (g_esp_mic_online && !g_esp_mic_muted) ? g_esp_mic_peak : 0;
+            const hasSignal = (activePeak >= 180) || (g_esp_mic_online && !g_esp_mic_muted && g_esp_mic_voice && activePeak >= 100);
+            const isVoice = g_esp_mic_online && !g_esp_mic_muted && (g_esp_mic_voice || activePeak >= 320);
+            const peakPct = hasSignal ? Math.min(100, Math.round(Math.min(1.0, activePeak / 2000.0) * 100)) : 0;
+            updateMicMeterDom(activePeak, peakPct, isVoice);
+
+            if (!g_vis_visible || !hasSignal) {
+                stopVisualizerLoop();
+                if (g_vis_visible) renderSilentVisualizerOnce();
+                return;
+            }
+            if (g_vis_raf_id === null) {
+                g_vis_raf_id = requestAnimationFrame(runVisualizerFrame);
             }
         }
 
-        runVisualizerFrame();
+        // Pause canvas animation when #vis-card is off-screen (contentvisibilityautostatechange + IO fallback)
+        const visCardEl = document.getElementById('vis-card');
+        if (visCardEl) {
+            if ('contentVisibility' in document.documentElement.style) {
+                visCardEl.addEventListener('contentvisibilityautostatechange', (e) => {
+                    g_vis_visible = !e.skipped;
+                    syncVisualizerState();
+                });
+            } else if ('IntersectionObserver' in window) {
+                const io = new IntersectionObserver((entries) => {
+                    entries.forEach((entry) => {
+                        g_vis_visible = entry.isIntersecting;
+                        syncVisualizerState();
+                    });
+                }, { rootMargin: '150px' });
+                io.observe(visCardEl);
+            }
+        }
+
+        syncVisualizerState();
     </script>
 </body>
 </html>
