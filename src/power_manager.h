@@ -47,12 +47,12 @@ public:
     // 🔒 Cấu hình Cặp Pin 2 Cell Panasonic NCR18650B mắc song song (1S2P)
     static constexpr float BATTERY_NOMINAL_MAH = 5300.0f; // Dung lượng chuẩn thực tế đã nghiệm thu và hiệu chuẩn (5300mAh)
 
-    // Ngưỡng điện áp phân biệt 3 trạng thái thực nghiệm chuẩn xác:
-    // 1. Sạc qua ESP32: V >= 4.90V (hoặc có tín hiệu USB CDC)
-    // 2. Sạc qua Mạch sạc nhỏ: V <= 4.73V (dòng sạc ghì áp xuống 4.61V - 4.69V)
-    // 3. Chạy Pin độc lập: 4.74V <= V <= 4.88V (thực tế 4.76V - 4.87V)
+    // Ngưỡng điện áp phân biệt 3 trạng thái thực nghiệm trên tải thật (~155mA nền):
+    // 1. Cắm USB qua ESP32 (Direct DC): V >= 4.90V (hoặc có tín hiệu USB CDC) -> thực tế 5.06V - 5.11V
+    // 2. Chạy Pin độc lập (Boost):      4.49V <= V < 4.90V                    -> thực tế 4.56V - 4.61V
+    // 3. Sạc qua Mạch sạc nhỏ:          4.00V <= V <= 4.48V (current < 260mA) -> thực tế 4.35V - 4.39V
     static constexpr float V_THRESH_ESP32_CHARGE = 4.90f;
-    static constexpr float V_THRESH_MODULE_CHARGE = 4.73f;
+    static constexpr float V_THRESH_MODULE_CHARGE = 4.48f;
 
     // Tốc độ nạp bù ảo tương đương dòng sạc chuẩn của mạch sạc TP4056/PowerBank (~800mA)
     static constexpr float VIRTUAL_CHARGE_RATE_MA = 800.0f;
@@ -350,9 +350,10 @@ private:
         float current_mag = fabsf(m_i_filtered);
 
         // 1. Nhận diện 3 trạng thái nguồn: Sạc thật qua Mạch Sạc Nhỏ vs Cắm nguồn ESP32 vs Chạy Pin
-        // Nhận diện sạc qua Mạch Sạc Nhỏ: Điện áp ghì sụt xuống 4.00V <= V <= 4.73V KHI TẢI TĨNH (current_mag < 30mA)
-        // Khi đèn bật sáng (current_mag >= 30mA), áp sụt là do xả tải nặng qua mạch Boost -> KHÔNG kích hoạt sạc!
-        bool low_v_charge_candidate = (m_state.bus_voltage_v <= V_THRESH_MODULE_CHARGE && m_state.bus_voltage_v >= 4.00f && current_mag < 30.0f);
+        // Nhận diện sạc qua Mạch Sạc Nhỏ: Điện áp ghì sụt xuống 4.00V <= V <= 4.73V khi không xả tải LED nặng
+        // Lưu ý: Toàn mạch (ESP32-S3 + Wi-Fi + OLED + cảm biến + mic) tiêu thụ ~140-190mA ngay cả khi tắt LED,
+        // nên ngưỡng phân biệt với xả tải LED nặng là current_mag < 260mA (thay vì 30mA cũ).
+        bool low_v_charge_candidate = (m_state.bus_voltage_v <= V_THRESH_MODULE_CHARGE && m_state.bus_voltage_v >= 4.00f && current_mag < 260.0f);
         if (low_v_charge_candidate) {
             if (m_low_v_charge_count < 3) m_low_v_charge_count++;
         } else {
@@ -422,14 +423,15 @@ private:
             }
 
             // THUẬT TOÁN 2: NEO ĐIỆN ÁP ĐÁY CHỐNG BÁO ẢO (VOLTAGE-ANCHOR BOTTOM SYNC)
-            if (m_state.bus_voltage_v <= 4.20f) {
+            // Khớp điện áp thực tế khi chạy pin có tải nền (~155mA: khỏe 4.56-4.61V, yếu <=4.45V, cạn <=4.30V)
+            if (m_state.bus_voltage_v <= 4.10f) {
                 m_rem_mah = 0.0f;
-            } else if (m_state.bus_voltage_v <= 4.60f) {
+            } else if (m_state.bus_voltage_v <= 4.30f) {
                 if (m_rem_mah > 0.05f * BATTERY_NOMINAL_MAH) {
                     m_rem_mah = 0.05f * BATTERY_NOMINAL_MAH;
                 }
-            } else if (m_state.bus_voltage_v <= 4.65f && current_mag >= 20.0f) {
-                // Pin yếu: Khi bật đèn mà áp boost sụt <= 4.65V -> Ghì về tối đa 20% (1 vạch)
+            } else if (m_state.bus_voltage_v <= 4.45f && current_mag >= 260.0f) {
+                // Pin yếu: Khi bật đèn tải nặng mà áp boost sụt <= 4.45V -> Ghì về tối đa 20%
                 if (m_rem_mah > 0.20f * BATTERY_NOMINAL_MAH) {
                     m_rem_mah = 0.20f * BATTERY_NOMINAL_MAH;
                 }

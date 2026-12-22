@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 import wave
 import webbrowser
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 # Fix Windows console UTF-8 output cleanly
@@ -256,7 +256,7 @@ def disambiguate_vietnamese_homophones(raw_text: str) -> str:
         return ""
 
     # 1. Wake-word phonetic disambiguation
-    text = re.sub(r"\b(đè\s+nơi|đen\s+ơi|đền\s+ơi|dèn\s+ơi|đèn\s+ới|đèn\s+ời|đèn\s+ơ|để\s+gói|để\s+nói|đem\s+ơi|đêm\s+ơi|tên\s+ơi|tiền\s+ơi)\b", "đèn ơi", text)
+    text = re.sub(r"\b(đè\s+nơi|đen\s+ơi|đền\s+ơi|dèn\s+ơi|đèn\s+ới|đèn\s+ời|đèn\s+ơ|để\s+gói|để\s+nói|đem\s+ơi|đêm\s+ơi|tên\s+ơi|tiền\s+ơi|đầy\s+hơi)\b", "đèn ơi", text)
     # Context-aware wake-word fix when Google STT mishears "đèn ơi" before an explicit lamp/sensor verb
     text = re.sub(
         r"^(?:nàng|bình|bé|bên|lên|tiền|đến|đề|gà|bạn)\s+(?:ơi|ới|ời)\s+(?=(?:bật|mở|tắt|tăng|giảm|chỉnh|đặt|đổi|chuyển|kiểm\s+tra|đọc|xem|hỏi|cho|nhiệt|độ|ánh|khoảng|pin|chế\s+độ))",
@@ -558,11 +558,61 @@ def _extract_json_object(raw_text: str):
     return None
 
 
+def _parse_ai_context_response(parsed: dict, backend_label: str, intent_prefix: str):
+    """Normalize structured AI JSON into {lamp_cmd, action, reply, intent_tag, ignore}."""
+    if not isinstance(parsed, dict):
+        return None
+    intent = str(parsed.get("intent") or "").strip().lower()
+    if intent == "ignore":
+        return {
+            "lamp_cmd": None,
+            "action": str(parsed.get("action") or f"{backend_label} — Bỏ qua nhiễu/câu vô nghĩa")[:80],
+            "reply": "",
+            "intent_tag": f"{intent_prefix}_ignore",
+            "ignore": True,
+        }
+    reply = str(parsed.get("reply") or "").strip()
+    lamp_cmd = _validate_ai_lamp_cmd(parsed.get("lamp_cmd"))
+    if not reply and lamp_cmd is None:
+        return None
+    return {
+        "lamp_cmd": lamp_cmd,
+        "action": str(parsed.get("action") or backend_label)[:80],
+        "reply": (reply or "Đã cập nhật trạng thái đèn theo ngữ cảnh.")[:240],
+        "intent_tag": f"{intent_prefix}_{intent or 'ctx'}",
+        "ignore": False,
+    }
+
+
+def is_meaningless_transcript(text: str) -> bool:
+    """Detect short/garbled noise transcripts with zero lamp, sensor, or conversational intent."""
+    cleaned = re.sub(r"[^\w\sàáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]", " ", (text or "").lower())
+    words = [w for w in cleaned.split() if w]
+    if not words:
+        return True
+    # Pure filler / single-char / noise bursts
+    filler = {"à", "ừ", "ờ", "ơ", "ơ", "ơ", "uh", "um", "a", "e", "i", "o", "u", "dạ", "vâng", "hả", "gì"}
+    if all(w in filler or len(w) == 1 for w in words):
+        return True
+    # Domain or question indicators -> NOT meaningless
+    meaningful_hints = (
+        "đèn", "sáng", "tối", "bật", "tắt", "mở", "chế độ", "học", "đọc", "ngủ", "mắt",
+        "vàng", "trắng", "ấm", "lạnh", "nhiệt", "ẩm", "pin", "tư thế", "khoảng cách", "giờ",
+        "chào", "cảm ơn", "tạm biệt", "giúp", "mấy", "bao nhiêu", "tại sao", "như thế nào",
+        "mệt", "lưng", "chữ", "nhìn", "quay lại", "thêm", "bớt", "nữa", "đừng", "không",
+    )
+    joined = " ".join(words)
+    if any(h in joined for h in meaningful_hints):
+        return False
+    # Short 1-2 word non-domain utterances are almost always room noise / STT mishearings
+    return len(words) <= 2
+
+
 def call_ai_llm_with_context(command_text: str, telemetry: dict, dialogue_history=None):
     """
-    Layer 2: Structured AI LLM fallback (Google Gemini API primary, Local Ollama secondary).
+    Layer 2: Structured AI LLM Context Analyzer & Nonsense Filter (Gemini API primary, Ollama secondary).
     Runs 100% on PC Server (0 load on ESP32). Receives live lamp + sensor + conversation context
-    and returns validated {"lamp_cmd": tuple|None, "action": str, "reply": str} or None if unavailable.
+    and classifies into intent: "command" | "reply" | "ignore".
     """
     if not HAS_REQUESTS:
         return None
@@ -573,7 +623,7 @@ def call_ai_llm_with_context(command_text: str, telemetry: dict, dialogue_histor
     hist_block = "\n".join(hist_lines) if hist_lines else "(Chưa có lịch sử trước đó)"
 
     system_prompt = (
-        "Bạn là trợ lý đèn bàn thông minh nói tiếng Việt tự nhiên, ngắn gọn tối đa 2 câu, KHÔNG dùng emoji.\n"
+        "Bạn là bộ phân tích ngữ cảnh thông minh cho đèn bàn học, nói tiếng Việt tự nhiên, ngắn gọn tối đa 2 câu, KHÔNG dùng emoji.\n"
         f"Trạng thái hiện tại của đèn & phòng: power={int(bool(telemetry.get('lamp_power', telemetry.get('brightness', 0) > 0)))}, "
         f"brightness={int(telemetry.get('brightness', 0))}%, cct={int(telemetry.get('cct', 4000))}K, "
         f"mode={int(telemetry.get('mode', 0))} (0=Học Tập 80%/5000K, 1=Đọc Sách 70%/4000K, 2=Máy Tính 40%/4000K, "
@@ -582,9 +632,12 @@ def call_ai_llm_with_context(command_text: str, telemetry: dict, dialogue_histor
         f"lux={float(telemetry.get('lux', 0.0)):.0f}, dist={float(telemetry.get('distance_cm', 0.0)):.0f}cm, "
         f"study_min={int(telemetry.get('session_sec', 0)) // 60}, battery={int(telemetry.get('battery_soc', 100))}%.\n"
         f"Hội thoại gần đây:\n{hist_block}\n"
-        "Hãy hiểu từ đồng âm, phủ định và ngữ cảnh tự nhiên. Trả về DUY NHẤT 1 JSON hợp lệ dạng:\n"
-        '{"lamp_cmd": [pwr, br, cct, mode] hoặc null, "action": "mô tả ngắn <= 60 ký tự", "reply": "câu trả lời tiếng Việt"}\n'
-        "Nếu người dùng phủ định (VD 'đừng tắt đèn') hoặc chỉ hỏi thông tin/trò chuyện thì đặt lamp_cmd là null."
+        "Nhiệm vụ phân tích ngữ cảnh:\n"
+        "1. Nếu câu bị STT nghe nhiễu thành vô nghĩa, lầm bầm, hoặc nói chuyện ngoài lề KHÔNG liên quan tới đèn/học tập/hỏi trợ lý -> đặt intent='ignore', lamp_cmd=null, reply=''.\n"
+        "2. Nếu câu bị STT nghe sai chính tả/đồng âm nhưng dựa vào trạng thái đèn hiện tại vẫn suy ra được lệnh (VD đèn đang bật mà nghe 'cắt đèn' -> tắt đèn), hoặc câu nói ngữ cảnh đời sống (VD 'chuẩn bị đi ngủ', 'không thấy chữ', 'mỏi mắt') -> đặt intent='command', trả lamp_cmd=[pwr, br, cct, mode] hợp lệ.\n"
+        "3. Nếu là câu phủ định (VD 'đừng tắt đèn') hoặc hỏi thông tin/trò chuyện hợp lệ -> đặt intent='reply', lamp_cmd=null.\n"
+        "Trả về DUY NHẤT 1 JSON hợp lệ dạng:\n"
+        '{"intent": "command"|"reply"|"ignore", "lamp_cmd": [pwr, br, cct, mode] hoặc null, "action": "mô tả ngắn <= 60 ký tự", "reply": "câu trả lời tiếng Việt hoặc rỗng nếu ignore"}'
     )
 
     # Backend 1: Google Gemini API (fast, accurate Vietnamese, zero local RAM/GPU cost)
@@ -598,7 +651,7 @@ def call_ai_llm_with_context(command_text: str, telemetry: dict, dialogue_histor
                     "system_instruction": {"parts": [{"text": system_prompt}]},
                     "contents": [{"role": "user", "parts": [{"text": command_text}]}],
                     "generationConfig": {
-                        "temperature": 0.25,
+                        "temperature": 0.2,
                         "maxOutputTokens": 220,
                         "responseMimeType": "application/json",
                     },
@@ -610,13 +663,9 @@ def call_ai_llm_with_context(command_text: str, telemetry: dict, dialogue_histor
                         parts = (cands[0].get("content") or {}).get("parts") or []
                         raw_out = "".join(p.get("text", "") for p in parts).strip()
                         parsed = _extract_json_object(raw_out)
-                        if parsed and parsed.get("reply"):
-                            return {
-                                "lamp_cmd": _validate_ai_lamp_cmd(parsed.get("lamp_cmd")),
-                                "action": str(parsed.get("action") or f"AI Gemini ({m_try})")[:80],
-                                "reply": str(parsed.get("reply")).strip()[:240],
-                                "intent_tag": "ai_gemini",
-                            }
+                        res = _parse_ai_context_response(parsed, f"AI Gemini ({m_try})", "ai_gemini")
+                        if res:
+                            return res
             except Exception:
                 continue
 
@@ -636,15 +685,11 @@ def call_ai_llm_with_context(command_text: str, telemetry: dict, dialogue_histor
         if r.status_code == 200:
             raw_out = (r.json().get("response") or "").strip()
             parsed = _extract_json_object(raw_out)
-            if parsed and parsed.get("reply"):
-                return {
-                    "lamp_cmd": _validate_ai_lamp_cmd(parsed.get("lamp_cmd")),
-                    "action": str(parsed.get("action") or f"AI Ollama ({ollama_model})")[:80],
-                    "reply": str(parsed.get("reply")).strip()[:240],
-                    "intent_tag": "ai_ollama",
-                }
+            res = _parse_ai_context_response(parsed, f"AI Ollama ({ollama_model})", "ai_ollama")
+            if res:
+                return res
             if raw_out:
-                return {"lamp_cmd": None, "action": "AI Ollama trả lời", "reply": raw_out[:210], "intent_tag": "ai_ollama"}
+                return {"lamp_cmd": None, "action": "AI Ollama trả lời", "reply": raw_out[:210], "intent_tag": "ai_ollama", "ignore": False}
     except Exception:
         pass
 
@@ -727,7 +772,7 @@ def interpret_vietnamese_command(command_text: str, telemetry: dict, context: di
             "intent_tag": "sensor_env",
         }
 
-    if any(k in cmd for k in ["ánh sáng phòng", "độ sáng phòng", "bao nhiêu lux", "phòng có tối", "phòng có sáng"]):
+    if any(k in cmd for k in ["ánh sáng phòng", "ánh sáng hiện tại", "cường độ ánh sáng", "độ sáng phòng", "bao nhiêu lux", "phòng có tối", "phòng có sáng"]):
         lux = float(telemetry.get("lux", 0.0))
         desc = "khá tối" if lux < 40 else ("vừa phải" if lux < 180 else "đủ sáng")
         return {
@@ -890,8 +935,8 @@ def interpret_vietnamese_command(command_text: str, telemetry: dict, context: di
     want_off = any(k in cmd for k in ["tắt đèn", "tắt đi", "tắt nguồn", "tắt"])
     want_on = any(k in cmd for k in ["bật đèn", "mở đèn", "bật lên", "bật"])
 
-    # Pure preset (no extra % or color override)
-    if preset_hit and explicit_br is None and not want_warm and not want_cool and not want_brighter and not want_dimmer:
+    # Pure preset (no extra % or color override; explicit 'tắt' takes priority over preset)
+    if preset_hit and not want_off and explicit_br is None and not want_warm and not want_cool and not want_brighter and not want_dimmer:
         p_name, p_br, p_cct, p_md, p_reply = preset_hit
         return {
             "lamp_cmd": (1, p_br, p_cct, p_md),
@@ -961,17 +1006,78 @@ def interpret_vietnamese_command(command_text: str, telemetry: dict, context: di
             "intent_tag": "power_on",
         }
 
-    # 8. Layer 2: Structured AI LLM Fallback (Google Gemini API or Local Ollama) with Full Context
+    # 7.5 State-Aware ASR Repair & Situational Life Context (works instantly even without LLM key)
+    curr_pwr = 1 if (telemetry.get("lamp_power", curr_br > 0)) else 0
+    if curr_pwr == 1 and re.search(r"\b(cắt|át|hắt|tát|đắt)\s+đèn\b", cmd):
+        return {
+            "lamp_cmd": (0, 0, curr_cct, curr_mode),
+            "action": "Ngữ cảnh (sửa STT) -> Tắt đèn bàn",
+            "reply": "Đã tắt đèn bàn.",
+            "intent_tag": "ctx_repair_off",
+        }
+    if curr_pwr == 0 and re.search(r"\b(bắt|mắt|vật|bất)\s+đèn\b", cmd):
+        br = max(50, curr_br) if curr_br == 0 else curr_br
+        return {
+            "lamp_cmd": (1, br, curr_cct, curr_mode),
+            "action": f"Ngữ cảnh (sửa STT) -> Bật đèn ({br}%)",
+            "reply": f"Đã bật đèn ở mức sáng {br} phần trăm.",
+            "intent_tag": "ctx_repair_on",
+        }
+    if any(k in cmd for k in ("đi ngủ", "ngủ đây", "chuẩn bị ngủ", "muốn ngủ", "ngủ thôi")):
+        if "đèn ngủ" in cmd or "nhẹ" in cmd or "ban đêm" in cmd:
+            return {
+                "lamp_cmd": (1, 10, 2700, 4),
+                "action": "Ngữ cảnh đi ngủ -> Chế độ Ban Đêm (10%, 2700K)",
+                "reply": "Chúc bạn ngủ ngon, tôi đã chuyển sang chế độ đèn ngủ dịu nhẹ 10 phần trăm.",
+                "intent_tag": "ctx_sleep_dim",
+            }
+        return {
+            "lamp_cmd": (0, 0, curr_cct, curr_mode),
+            "action": "Ngữ cảnh đi ngủ -> Tắt đèn bàn",
+            "reply": "Chúc bạn ngủ ngon, tôi đã tắt đèn bàn giúp bạn.",
+            "intent_tag": "ctx_sleep_off",
+        }
+    if any(k in cmd for k in ("không thấy chữ", "khó nhìn", "không nhìn rõ", "mờ chữ")):
+        lux_val = float(telemetry.get("lux", 0.0) or 0.0)
+        lux_note = f" Ánh sáng phòng hiện chỉ {lux_val:.0f} lux." if lux_val > 0 and lux_val < 120 else ""
+        return {
+            "lamp_cmd": (1, 75, 4200, 1),
+            "action": "Ngữ cảnh khó nhìn -> Chế độ Đọc Sách (75%, 4200K)",
+            "reply": f"Tôi đã tăng sáng lên 75 phần trăm chế độ đọc sách cho dễ nhìn chữ.{lux_note}",
+            "intent_tag": "ctx_read_boost",
+        }
+    if any(k in cmd for k in ("mệt quá", "mỏi lưng", "đau lưng", "học lâu quá")):
+        study_min = int(telemetry.get("session_sec", 0) or 0) // 60
+        min_note = f" Bạn đã ngồi {study_min} phút rồi," if study_min > 0 else ""
+        return {
+            "lamp_cmd": (1, 35, 3000, 3),
+            "action": "Ngữ cảnh nghỉ ngơi -> Chế độ Thư Giãn (35%, 3000K)",
+            "reply": f"{min_note} tôi chuyển sang ánh sáng thư giãn 35 phần trăm, bạn đứng dậy vươn vai nghỉ vài phút nhé.".strip(),
+            "intent_tag": "ctx_rest",
+        }
+
+    # 8. Layer 2: Structured AI LLM Context Analyzer & Nonsense Filter (Gemini API or Local Ollama)
     if allow_llm:
         ai_res = call_ai_llm_with_context(command_text, telemetry, ctx.get("dialogue_history"))
         if ai_res:
             return ai_res
+
+    # 9. Local Nonsense / Noise Filter when AI LLM is unavailable: stay silent on meaningless gibberish
+    if is_meaningless_transcript(cmd):
+        return {
+            "lamp_cmd": None,
+            "action": f"Bỏ qua — Câu vô nghĩa/nhiễu: {command_text}",
+            "reply": "",
+            "intent_tag": "local_ignore",
+            "ignore": True,
+        }
 
     return {
         "lamp_cmd": None,
         "action": f"Nhận câu nói: {command_text}",
         "reply": "Tôi đã nghe rõ nhưng chưa có lệnh phù hợp. Bạn có thể nói bật đèn, tắt đèn, học bài, đọc sách, chói quá hoặc hỏi nhiệt độ phòng.",
         "intent_tag": "unknown",
+        "ignore": False,
     }
 
 
@@ -1170,6 +1276,18 @@ def handle_recognized_speech_text(lan_mgr, raw_text: str, force_command: bool = 
                 "dialogue_history": list(g_dialogue_memory),
             }
         result = interpret_vietnamese_command(target_cmd, telemetry_copy, context=ctx_copy)
+
+        if result.get("ignore"):
+            record_and_broadcast_voice_event(
+                lan_mgr,
+                cmd=text,
+                reply="",
+                action=result.get("action") or "Bỏ qua — Câu vô nghĩa/nhiễu ngữ cảnh",
+                event_type="ignore",
+                speak=False,
+            )
+            print(f"[VOICE] Context filter ignored meaningless speech: '{text}'")
+            return
 
         if result["lamp_cmd"] is not None:
             pwr, br, cct, md = result["lamp_cmd"]
@@ -1884,7 +2002,10 @@ class LocalHubRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(pcm_data)))
             self.end_headers()
             if pcm_data:
-                self.wfile.write(pcm_data)
+                try:
+                    self.wfile.write(pcm_data)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
 
         elif url.path == "/api/status":
             with g_lock:
@@ -1987,7 +2108,8 @@ def main():
     threading.Thread(target=udp_audio_receiver, args=(lan_mgr,), daemon=True).start()
     threading.Thread(target=lan_mgr.discovery_worker, daemon=True).start()
 
-    httpd = HTTPServer(("0.0.0.0", HTTP_PORT), LocalHubRequestHandler)
+    httpd = ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), LocalHubRequestHandler)
+    httpd.daemon_threads = True
     dashboard_url = f"http://localhost:{HTTP_PORT}"
     print(f"[SERVER] Web Dashboard ONLINE at: {dashboard_url} (or http://{local_ip}:{HTTP_PORT})")
     print("[SERVER] Single Hardware Mic Mode ACTIVE: Listening ONLY to ESP32 INMP441 on UDP 12345!")

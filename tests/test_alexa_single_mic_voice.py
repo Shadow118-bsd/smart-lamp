@@ -375,6 +375,59 @@ class TestPcServerInmp441Pipeline(unittest.TestCase):
         self.assertEqual(self.app._validate_ai_lamp_cmd([0, 80, 4000, 1]), (0, 0, 4000, 1))
         self.assertIsNone(self.app._validate_ai_lamp_cmd("bad"))
 
+    def test_context_repair_situational_life_and_nonsense_filter(self):
+        tel_on = {
+            "lamp_power": 1,
+            "brightness": 80,
+            "cct": 5000,
+            "mode": 0,
+            "lux": 35.0,
+            "session_sec": 2400,
+        }
+        tel_off = {
+            "lamp_power": 0,
+            "brightness": 0,
+            "cct": 4000,
+            "mode": 0,
+            "lux": 20.0,
+            "session_sec": 0,
+        }
+
+        # 1. State-aware ASR repair ("cắt đèn" while ON -> OFF; "bắt đèn" while OFF -> ON)
+        res_off = self.app.interpret_vietnamese_command("cắt đèn", tel_on, allow_llm=False)
+        self.assertEqual(res_off["lamp_cmd"][0], 0)
+        self.assertFalse(res_off.get("ignore", False))
+
+        res_on = self.app.interpret_vietnamese_command("bắt đèn", tel_off, allow_llm=False)
+        self.assertEqual(res_on["lamp_cmd"][0], 1)
+
+        # 2. Situational life context ("chuẩn bị ngủ", "không thấy chữ", "mỏi lưng quá")
+        res_sleep = self.app.interpret_vietnamese_command("anh chuẩn bị ngủ rồi", tel_on, allow_llm=False)
+        self.assertEqual(res_sleep["lamp_cmd"][0], 0)
+
+        res_read = self.app.interpret_vietnamese_command("không thấy chữ đâu hết", tel_on, allow_llm=False)
+        self.assertEqual(res_read["lamp_cmd"][0], 1)
+        self.assertGreaterEqual(res_read["lamp_cmd"][1], 75)
+
+        res_rest = self.app.interpret_vietnamese_command("ngồi nãy giờ mỏi lưng quá", tel_on, allow_llm=False)
+        self.assertEqual(res_rest["lamp_cmd"], (1, 35, 3000, 3))
+
+        # 3. Local nonsense / noise filter silently ignores meaningless short gibberish
+        res_noise = self.app.interpret_vietnamese_command("bình gói", tel_on, allow_llm=False)
+        self.assertTrue(res_noise.get("ignore", False))
+        self.assertIsNone(res_noise["lamp_cmd"])
+        self.assertEqual(res_noise["reply"], "")
+
+        # 4. AI JSON structured "ignore" response stays silent
+        parsed_ign = self.app._parse_ai_context_response(
+            {"intent": "ignore", "lamp_cmd": None, "action": "Lọc nhiễu", "reply": ""},
+            "AI Gemini",
+            "ai_gemini",
+        )
+        self.assertTrue(parsed_ign["ignore"])
+        self.assertIsNone(parsed_ign["lamp_cmd"])
+        self.assertEqual(parsed_ign["reply"], "")
+
 
 if __name__ == "__main__":
     unittest.main()
