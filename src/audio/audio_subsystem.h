@@ -205,12 +205,16 @@ inline void init_i2s_microphone() {
     };
     esp_err_t err = i2s_driver_install(I2S_NUM_0, &mic_config, 0, NULL);
     if (err == ESP_OK) {
+        // Hardware protection: force SD strictly INPUT+PULLDOWN before attaching I2S
+        // and use lowest drive strength (CAP_0 ~5mA) on SCK/WS to minimize ringing/overshoot on breadboard wires
+        gpio_set_direction((gpio_num_t)PIN_MIC_SD, GPIO_MODE_INPUT);
+        gpio_set_pull_mode((gpio_num_t)PIN_MIC_SD, GPIO_PULLDOWN_ONLY);
         i2s_set_pin(I2S_NUM_0, &pin_config);
-        gpio_set_drive_capability((gpio_num_t)PIN_MIC_SCK, GPIO_DRIVE_CAP_2);
-        gpio_set_drive_capability((gpio_num_t)PIN_MIC_WS, GPIO_DRIVE_CAP_2);
+        gpio_set_drive_capability((gpio_num_t)PIN_MIC_SCK, GPIO_DRIVE_CAP_0);
+        gpio_set_drive_capability((gpio_num_t)PIN_MIC_WS, GPIO_DRIVE_CAP_0);
         i2s_zero_dma_buffer(I2S_NUM_0);
         g_mic_online = true;
-        Serial.println("[INMP441] I2S Microphone ONLINE (32-bit Stereo Auto-L/R DMA Capture)!");
+        Serial.println("[INMP441] I2S Microphone ONLINE (32-bit Stereo Auto-L/R DMA Capture, Low-Ringing CAP_0)!");
     } else {
         Serial.printf("[INMP441] I2S Driver install failed: %d\n", err);
     }
@@ -595,6 +599,109 @@ inline void stream_audio_from_udp(uint32_t total_bytes) {
     }
 
     Serial.printf("[UDP AUDIO RX DONE] Target: %u, Streamed: %u bytes\n", target_bytes, received);
+}
+
+// Lossless TCP HTTP pull for PC-synthesized Vietnamese replies (100% immune to LwIP 6-packet UDP drops)
+inline void stream_audio_from_http_tcp(uint32_t total_bytes) {
+    if (!g_speaker_online || total_bytes < 4 || g_server_ip == IPAddress(0, 0, 0, 0)) return;
+
+    WiFiClient client;
+    client.setTimeout(1500);
+    if (!client.connect(g_server_ip, 8080)) {
+        Serial.println("[TCP AUDIO] Connect to PC server :8080 failed!");
+        return;
+    }
+
+    client.printf("GET /api/tts_pcm HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", g_server_ip.toString().c_str());
+
+    // Wait for end of HTTP headers (\r\n\r\n)
+    unsigned long hdr_start = millis();
+    int match = 0;
+    const char* target_seq = "\r\n\r\n";
+    while (millis() - hdr_start < 2000 && (client.connected() || client.available())) {
+        if (client.available()) {
+            char c = (char)client.read();
+            if (c == target_seq[match]) {
+                match++;
+                if (match == 4) break;
+            } else {
+                match = (c == '\r') ? 1 : 0;
+            }
+        } else {
+            vTaskDelay(1);
+        }
+    }
+    if (match < 4) {
+        client.stop();
+        Serial.println("[TCP AUDIO] HTTP header timeout!");
+        return;
+    }
+
+    uint32_t target_bytes = total_bytes & (~1U);
+    uint32_t prebuf_target = min(target_bytes, (uint32_t)VOICE_PREBUFFER_BYTES);
+    uint32_t received = 0;
+    uint32_t prebuf_len = 0;
+    bool i2s_started = false;
+    bool has_carry = false;
+    uint8_t carry_byte = 0;
+    SpeakerVoiceDsp dsp;
+    uint8_t rx_buf[512];
+    unsigned long last_rx_ms = millis();
+
+    g_speaker_playing = true;
+
+    while (received < target_bytes && (millis() - last_rx_ms < 2500)) {
+        int avail = client.available();
+        if (avail > 0) {
+            int want = min((int)sizeof(rx_buf), min(avail, (int)(target_bytes - received)));
+            int n = client.read(rx_buf, want);
+            if (n > 0) {
+                received += (uint32_t)n;
+                last_rx_ms = millis();
+
+                if (!i2s_started) {
+                    size_t to_copy = min((size_t)n, (size_t)(VOICE_RAM_BUFFER_MAX - prebuf_len));
+                    memcpy(s_voice_ram_buffer + prebuf_len, rx_buf, to_copy);
+                    prebuf_len += to_copy;
+
+                    if (prebuf_len >= prebuf_target || received >= target_bytes) {
+                        i2s_started = speaker_acquire();
+                        if (i2s_started) {
+                            speaker_write_silence_ms(60);
+                            write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, dsp, 11, 10);
+                            if ((size_t)n > to_copy) {
+                                write_mono_pcm_chunk_to_i2s(rx_buf + to_copy, (size_t)n - to_copy, has_carry, carry_byte, dsp, 11, 10);
+                            }
+                        }
+                    }
+                } else {
+                    write_mono_pcm_chunk_to_i2s(rx_buf, (size_t)n, has_carry, carry_byte, dsp, 11, 10);
+                }
+            }
+        } else {
+            if (!client.connected()) break;
+            vTaskDelay(1);
+        }
+    }
+
+    client.stop();
+
+    if (!i2s_started && prebuf_len >= 4) {
+        i2s_started = speaker_acquire();
+        if (i2s_started) {
+            speaker_write_silence_ms(60);
+            write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, dsp, 11, 10);
+        }
+    }
+
+    if (i2s_started) {
+        speaker_release(180, 450);
+        enforce_hardware_shield();
+    } else {
+        g_speaker_playing = false;
+    }
+
+    Serial.printf("[TCP AUDIO RX DONE] Target: %u, Streamed: %u bytes\n", target_bytes, received);
 }
 
 // Internal helper: stream a pure sine tone into an ALREADY-OPEN speaker session (zero click between notes)

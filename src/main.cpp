@@ -423,7 +423,17 @@ void loop() {
             if (len > 0) {
                 packet_buf[len] = '\0';
                 String pkt = String(packet_buf);
-                if (pkt.startsWith("[VOICE_START:")) {
+                if (pkt.startsWith("[VOICE_PULL:")) {
+                    int idx1 = pkt.indexOf(':');
+                    int idx2 = pkt.indexOf(':', idx1 + 1);
+                    int idx3 = pkt.indexOf(']', idx2 + 1);
+                    if (idx2 > 0 && idx3 > 0) {
+                        uint32_t total_bytes = pkt.substring(idx2 + 1, idx3).toInt();
+                        if (total_bytes > 0 && total_bytes < 2000000) {
+                            stream_audio_from_http_tcp(total_bytes);
+                        }
+                    }
+                } else if (pkt.startsWith("[VOICE_START:")) {
                     int idx1 = pkt.indexOf(':');
                     int idx2 = pkt.indexOf(':', idx1 + 1);
                     int idx3 = pkt.indexOf(']', idx2 + 1);

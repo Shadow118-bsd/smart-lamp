@@ -106,8 +106,34 @@ PRESETS = [
 g_lock = threading.Lock()
 g_speaker_mute_until = 0.0
 g_wake_window_until = 0.0
+g_ptt_listen_until = 0.0         # Push-to-Talk active capture window (bypasses wake word via INMP441)
+g_latest_tts_pcm = b""           # Latest TTS PCM buffer served losslessly over TCP /api/tts_pcm
 g_voice_seq = 0
 g_speaker_lock = threading.Lock()
+g_prev_lamp_cmd = None           # Stores (pwr, br, cct, mode) before last change for "quay lại như cũ"
+g_last_adjust_intent = ""        # Tracks "brighter" | "dimmer" | "warmer" | "cooler" for follow-up "thêm chút nữa"
+g_dialogue_memory = collections.deque(maxlen=6)  # Recent (user_cmd, assistant_reply) turns for AI context
+
+
+def load_local_env_var(key: str, default: str = "") -> str:
+    """Read config key from process environment or local project .env file (never logged/committed)."""
+    val = os.environ.get(key, "").strip()
+    if val:
+        return val
+    env_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env"))
+    if os.path.exists(env_path):
+        try:
+            with open(env_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    if k.strip() == key:
+                        return v.strip().strip('"').strip("'")
+        except Exception:
+            pass
+    return default
 
 g_lamp_state = {
     "is_connected": False,
@@ -188,15 +214,169 @@ def classify_posture(dist_cm: float) -> str:
     return "Ngồi xa (>50cm)"
 
 
+DOMAIN_SCORE_KEYWORDS = [
+    "hey shine", "shine ơi", "đèn ơi", "trợ lý ơi",
+    "bật đèn", "tắt đèn", "mở đèn", "đèn bàn", "đèn ngủ",
+    "học bài", "học tập", "đọc sách", "máy tính", "thư giãn", "ban đêm",
+    "tăng sáng", "giảm sáng", "độ sáng", "sáng hơn", "tối hơn", "chói quá", "tối quá", "mỏi mắt",
+    "vàng ấm", "trắng lạnh", "ánh sáng vàng", "ánh sáng trắng", "nhiệt màu",
+    "nhiệt độ", "độ ẩm", "tư thế", "khoảng cách", "thời gian học", "phần trăm", "quay lại", "như cũ",
+]
+
+_SPOKEN_PERCENT_MAP = [
+    (r"\bmột trăm\b", "100"),
+    (r"\bchín mươi lăm\b", "95"),
+    (r"\bchín mươi\b", "90"),
+    (r"\btám mươi lăm\b", "85"),
+    (r"\btám mươi\b", "80"),
+    (r"\bbảy mươi lăm\b", "75"),
+    (r"\bbảy mươi\b", "70"),
+    (r"\bsáu mươi lăm\b", "65"),
+    (r"\bsáu mươi\b", "60"),
+    (r"\bnăm mươi lăm\b", "55"),
+    (r"\bnăm mươi\b", "50"),
+    (r"\bbốn mươi lăm\b", "45"),
+    (r"\bbốn mươi\b", "40"),
+    (r"\bba mươi lăm\b", "35"),
+    (r"\bba mươi\b", "30"),
+    (r"\bhai mươi lăm\b", "25"),
+    (r"\bhai mươi\b", "20"),
+    (r"\bmười lăm\b", "15"),
+    (r"\bmười\b", "10"),
+]
+
+
+def disambiguate_vietnamese_homophones(raw_text: str) -> str:
+    """
+    Layer 0: Normalize Vietnamese phonetic/regional ASR confusions into clean smart-lamp domain text.
+    Handles common Google STT homophones (bậc/bặt->bật, tắc/thắt->tắt, đè nơi->đèn ơi, hộc bài->học bài, etc.).
+    """
+    text = re.sub(r"\s+", " ", (raw_text or "").strip().lower())
+    if not text:
+        return ""
+
+    # 1. Wake-word phonetic disambiguation
+    text = re.sub(r"\b(đè\s+nơi|đen\s+ơi|đền\s+ơi|dèn\s+ơi|đèn\s+ới|đèn\s+ời|đèn\s+ơ|để\s+gói|để\s+nói|đem\s+ơi|đêm\s+ơi|tên\s+ơi|tiền\s+ơi)\b", "đèn ơi", text)
+    # Context-aware wake-word fix when Google STT mishears "đèn ơi" before an explicit lamp/sensor verb
+    text = re.sub(
+        r"^(?:nàng|bình|bé|bên|lên|tiền|đến|đề|gà|bạn)\s+(?:ơi|ới|ời)\s+(?=(?:bật|mở|tắt|tăng|giảm|chỉnh|đặt|đổi|chuyển|kiểm\s+tra|đọc|xem|hỏi|cho|nhiệt|độ|ánh|khoảng|pin|chế\s+độ))",
+        "đèn ơi ",
+        text,
+    )
+    text = re.sub(r"\b(hây|hay|hê|he|hai|hey)\s+(sai|sài|xay|xai|xài|shai|sine|size|side|shine)\b", "hey shine", text)
+    text = re.sub(r"\b(xai|sai|sài|shai|xay)\s+(ơi|ới|ời)\b", "shine ơi", text)
+
+    # 2. Power / action verb homophones
+    text = re.sub(r"\b(bậc|bặt|bực|bặc|bật)\s+(đèn|sáng|lên|chế độ|cho|hộ|giùm|giúp)\b", r"bật \2", text)
+    text = re.sub(r"\b(tắc|thắt|thắc|tặc|tác|tất|tắt)\s+(đèn|sáng|đi|hết|nguồn|cho|hộ|giùm|giúp|máy)\b", r"tắt \2", text)
+    text = re.sub(r"\b(mỡ|mớ|mở)\s+(đèn|sáng|lên|chế độ)\b", r"mở \2", text)
+
+    # 3. Preset, brightness, color & eye-comfort homophones
+    text = re.sub(r"\b(hộc|hợp|hoạc|hóc|học)\s+(bài|tập)\b", r"học \2", text)
+    text = re.sub(r"\bđọc\s+(sắc|xách|sát|sách)\b", "đọc sách", text)
+    text = re.sub(r"\b(dàng|dàn|vằng|vàng)\s+(ấm|nắng|hơn|dịu|nhẹ)\b", r"vàng \2", text)
+    text = re.sub(r"\b(trắn|trăng|trắng)\s+(lạnh|sán|xán|sáng|hơn|mát)\b", r"trắng \2", text)
+    text = re.sub(r"\b(sán|xán|sáng)\s+(hơn|lên|thêm|quá|nhất|rồi)\b", r"sáng \2", text)
+    text = re.sub(r"\b(tôi|thối|tồi|tối)\s+(quá|om|hơn|bớt|đi)\b", r"tối \2", text)
+    text = re.sub(r"\b(chối|trói|chói)\s+(mắt|quá|lắm|ghê)\b", r"chói \2", text)
+    text = re.sub(r"\b(mõi|mỗi|mỏi)\s+(mắt|quá)\b", r"mỏi \2", text)
+    text = re.sub(r"\b(thư\s+giãng|thư\s+dãn|thứ\s+giãn)\b", "thư giãn", text)
+
+    # 4. Sensor query homophones
+    text = re.sub(r"\b(nhiệt\s+đọ|nhiệp\s+độ)\b", "nhiệt độ", text)
+    text = re.sub(r"\b(đọ\s+ẩm|độ\s+ầm|độ\s+ấm)\b", "độ ẩm", text)
+    text = re.sub(r"\b(tư\s+thê|tự\s+thế|tử\s+thế)\b", "tư thế", text)
+
+    # 5. Spoken Vietnamese numbers -> digits (for brightness percentage like "năm mươi phần trăm" -> "50 phần trăm")
+    for pat, digit in _SPOKEN_PERCENT_MAP:
+        text = re.sub(pat + r"(?=\s*(%|phần trăm))", digit, text)
+
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def select_best_vietnamese_transcript(raw_stt_result) -> str:
+    """
+    Layer 0b: Rank N-Best Google STT candidates using phonetic homophone cleanup + smart-lamp domain scoring.
+    Accepts either `show_all=True` dict (`{"alternative": [...]}`) or plain string fallback.
+    """
+    if isinstance(raw_stt_result, str):
+        return disambiguate_vietnamese_homophones(raw_stt_result)
+    if not isinstance(raw_stt_result, dict):
+        return ""
+
+    alts = raw_stt_result.get("alternative") or []
+    if not alts:
+        return ""
+
+    best_text = ""
+    best_score = -1.0
+    for idx, item in enumerate(alts):
+        orig = (item.get("transcript") or "").strip()
+        if not orig:
+            continue
+        cleaned = disambiguate_vietnamese_homophones(orig)
+        conf = float(item.get("confidence", max(0.35, 0.85 - idx * 0.12)))
+        score = conf
+
+        # Reward smart-lamp domain relevance & wake-word matches
+        for kw in DOMAIN_SCORE_KEYWORDS:
+            if kw in cleaned:
+                score += 0.45
+        if any(w in cleaned for w in WAKE_WORDS):
+            score += 0.60
+
+        if score > best_score:
+            best_score = score
+            best_text = cleaned
+
+    return best_text
+
+
 def check_wake_word(text: str):
-    """Strict wake-word detector returning (has_wake, matched_word, remainder)."""
-    low = (text or "").strip().lower()
+    """Wake-word detector with homophone normalization returning (has_wake, matched_word, remainder)."""
+    low = disambiguate_vietnamese_homophones(text)
     for w in WAKE_WORDS:
         idx = low.find(w)
         if idx != -1:
             rem = re.sub(r"^[,\.\s\-\?\!:]+", "", low[idx + len(w) :]).strip()
             return True, w, rem
     return False, None, low
+
+
+def highpass_filter_pcm(pcm_bytes: bytes, cutoff_hz: float = 110.0) -> bytes:
+    """Apply a fast 1st-order high-pass filter to strip low-frequency room rumble/hum (<110Hz)."""
+    n_samples = len(pcm_bytes) // 2
+    if n_samples < 4:
+        return pcm_bytes
+    rc = 1.0 / (2.0 * math.pi * cutoff_hz)
+    dt = 1.0 / float(AUDIO_SAMPLE_RATE)
+    alpha = rc / (rc + dt)
+
+    if HAS_NUMPY:
+        arr = np.frombuffer(pcm_bytes[: n_samples * 2], dtype=np.int16).astype(np.float32)
+        out = np.empty_like(arr)
+        prev_x = float(arr[0])
+        prev_y = 0.0
+        out[0] = 0.0
+        for i in range(1, n_samples):
+            x = float(arr[i])
+            y = alpha * (prev_y + x - prev_x)
+            out[i] = y
+            prev_x = x
+            prev_y = y
+        return np.clip(np.round(out), -32768, 32767).astype(np.int16).tobytes()
+
+    samples = struct.unpack(f"<{n_samples}h", pcm_bytes[: n_samples * 2])
+    out_list = [0]
+    prev_x = float(samples[0])
+    prev_y = 0.0
+    for i in range(1, n_samples):
+        x = float(samples[i])
+        y = alpha * (prev_y + x - prev_x)
+        out_list.append(max(-32768, min(32767, int(y))))
+        prev_x = x
+        prev_y = y
+    return struct.pack(f"<{n_samples}h", *out_list)
 
 
 def compute_pcm_metrics(pcm_bytes: bytes):
@@ -207,6 +387,7 @@ def compute_pcm_metrics(pcm_bytes: bytes):
 
     if HAS_NUMPY:
         arr = np.frombuffer(pcm_bytes[: n_samples * 2], dtype=np.int16).astype(np.float32)
+        arr = arr - float(np.mean(arr))
         peak = int(np.max(np.abs(arr)))
         rms = float(np.sqrt(np.mean(arr * arr)))
         if peak < 180:
@@ -239,24 +420,29 @@ def compute_pcm_metrics(pcm_bytes: bytes):
     return peak, rms, wave_pts, [0.0] * 32
 
 
-def normalize_pcm_for_stt(pcm_bytes: bytes, target_peak: int = 20000, max_gain: float = 10.0) -> bytes:
-    """Normalize quiet far-field INMP441 speech cleanly for Vietnamese STT without clipping."""
+def normalize_pcm_for_stt(pcm_bytes: bytes, target_peak: int = 22000, max_gain: float = 14.0) -> bytes:
+    """High-pass filter, consonant pre-emphasis & normalize INMP441 speech cleanly for Vietnamese STT."""
     n_samples = len(pcm_bytes) // 2
     if n_samples == 0:
         return pcm_bytes
+    cleaned_bytes = highpass_filter_pcm(pcm_bytes, cutoff_hz=110.0)
     if HAS_NUMPY:
-        arr = np.frombuffer(pcm_bytes[: n_samples * 2], dtype=np.int16).astype(np.float32)
-        peak = float(np.max(np.abs(arr)))
-        if peak < 10.0:
-            return pcm_bytes
+        arr = np.frombuffer(cleaned_bytes[: n_samples * 2], dtype=np.int16).astype(np.float32)
+        # Gentle consonant pre-emphasis (boosts 2-4kHz clarity of 'đ', 't', 'b', 'ch' after MCU FIR LPF)
+        if n_samples > 2:
+            arr[1:] = arr[1:] - 0.35 * arr[:-1]
+        p995 = float(np.percentile(np.abs(arr), 99.5))
+        peak = max(p995, 10.0)
+        if float(np.max(np.abs(arr))) < 10.0:
+            return cleaned_bytes
         gain = min(max_gain, target_peak / peak)
         out = np.clip(np.round(arr * gain), -32768, 32767).astype(np.int16)
         return out.tobytes()
 
-    samples = struct.unpack(f"<{n_samples}h", pcm_bytes[: n_samples * 2])
+    samples = struct.unpack(f"<{n_samples}h", cleaned_bytes[: n_samples * 2])
     peak = max(abs(s) for s in samples)
     if peak < 10:
-        return pcm_bytes
+        return cleaned_bytes
     gain = min(max_gain, target_peak / float(peak))
     scaled = [max(-32768, min(32767, int(s * gain))) for s in samples]
     return struct.pack(f"<{n_samples}h", *scaled)
@@ -332,17 +518,205 @@ def synthesize_vietnamese_pcm(text: str) -> bytes:
         return b""
 
 
-def interpret_vietnamese_command(command_text: str, telemetry: dict):
+def _validate_ai_lamp_cmd(raw_cmd):
+    """Safely validate and clamp AI-returned [pwr, br, cct, mode] so ESP32 never gets invalid values."""
+    if not isinstance(raw_cmd, (list, tuple)) or len(raw_cmd) != 4:
+        return None
+    try:
+        pwr = 1 if int(raw_cmd[0]) != 0 else 0
+        br = max(0, min(100, int(raw_cmd[1])))
+        if pwr == 1 and br == 0:
+            br = 50
+        if pwr == 0:
+            br = 0
+        cct = max(2700, min(6500, int(raw_cmd[2])))
+        md = max(0, min(5, int(raw_cmd[3])))
+        return (pwr, br, cct, md)
+    except Exception:
+        return None
+
+
+def _extract_json_object(raw_text: str):
+    """Extract JSON dict cleanly even if LLM wraps response in markdown fences."""
+    if not raw_text:
+        return None
+    s = raw_text.strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s)
+        s = re.sub(r"\s*```$", "", s)
+    try:
+        obj = json.loads(s)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        m = re.search(r"\{.*\}", s, re.S)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+                return obj if isinstance(obj, dict) else None
+            except Exception:
+                pass
+    return None
+
+
+def call_ai_llm_with_context(command_text: str, telemetry: dict, dialogue_history=None):
     """
-    Parse Vietnamese smart-lamp command or sensor query.
+    Layer 2: Structured AI LLM fallback (Google Gemini API primary, Local Ollama secondary).
+    Runs 100% on PC Server (0 load on ESP32). Receives live lamp + sensor + conversation context
+    and returns validated {"lamp_cmd": tuple|None, "action": str, "reply": str} or None if unavailable.
+    """
+    if not HAS_REQUESTS:
+        return None
+
+    hist_lines = []
+    for u_txt, a_txt in list(dialogue_history or [])[-3:]:
+        hist_lines.append(f"- Người dùng: {u_txt} | Trợ lý: {a_txt}")
+    hist_block = "\n".join(hist_lines) if hist_lines else "(Chưa có lịch sử trước đó)"
+
+    system_prompt = (
+        "Bạn là trợ lý đèn bàn thông minh nói tiếng Việt tự nhiên, ngắn gọn tối đa 2 câu, KHÔNG dùng emoji.\n"
+        f"Trạng thái hiện tại của đèn & phòng: power={int(bool(telemetry.get('lamp_power', telemetry.get('brightness', 0) > 0)))}, "
+        f"brightness={int(telemetry.get('brightness', 0))}%, cct={int(telemetry.get('cct', 4000))}K, "
+        f"mode={int(telemetry.get('mode', 0))} (0=Học Tập 80%/5000K, 1=Đọc Sách 70%/4000K, 2=Máy Tính 40%/4000K, "
+        f"3=Thư Giãn 35%/3000K, 4=Ban Đêm 10%/2700K, 5=Thủ Công), "
+        f"temp={float(telemetry.get('temperature', 0.0)):.1f}C, hum={float(telemetry.get('humidity', 0.0)):.0f}%, "
+        f"lux={float(telemetry.get('lux', 0.0)):.0f}, dist={float(telemetry.get('distance_cm', 0.0)):.0f}cm, "
+        f"study_min={int(telemetry.get('session_sec', 0)) // 60}, battery={int(telemetry.get('battery_soc', 100))}%.\n"
+        f"Hội thoại gần đây:\n{hist_block}\n"
+        "Hãy hiểu từ đồng âm, phủ định và ngữ cảnh tự nhiên. Trả về DUY NHẤT 1 JSON hợp lệ dạng:\n"
+        '{"lamp_cmd": [pwr, br, cct, mode] hoặc null, "action": "mô tả ngắn <= 60 ký tự", "reply": "câu trả lời tiếng Việt"}\n'
+        "Nếu người dùng phủ định (VD 'đừng tắt đèn') hoặc chỉ hỏi thông tin/trò chuyện thì đặt lamp_cmd là null."
+    )
+
+    # Backend 1: Google Gemini API (fast, accurate Vietnamese, zero local RAM/GPU cost)
+    gemini_key = load_local_env_var("GEMINI_API_KEY")
+    if gemini_key:
+        model_name = load_local_env_var("GEMINI_MODEL", "gemini-2.5-flash")
+        for m_try in [model_name, "gemini-2.0-flash"]:
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{m_try}:generateContent?key={gemini_key}"
+                payload = {
+                    "system_instruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [{"role": "user", "parts": [{"text": command_text}]}],
+                    "generationConfig": {
+                        "temperature": 0.25,
+                        "maxOutputTokens": 220,
+                        "responseMimeType": "application/json",
+                    },
+                }
+                r = requests.post(url, json=payload, timeout=5.0)
+                if r.status_code == 200:
+                    cands = r.json().get("candidates") or []
+                    if cands:
+                        parts = (cands[0].get("content") or {}).get("parts") or []
+                        raw_out = "".join(p.get("text", "") for p in parts).strip()
+                        parsed = _extract_json_object(raw_out)
+                        if parsed and parsed.get("reply"):
+                            return {
+                                "lamp_cmd": _validate_ai_lamp_cmd(parsed.get("lamp_cmd")),
+                                "action": str(parsed.get("action") or f"AI Gemini ({m_try})")[:80],
+                                "reply": str(parsed.get("reply")).strip()[:240],
+                                "intent_tag": "ai_gemini",
+                            }
+            except Exception:
+                continue
+
+    # Backend 2: Local Ollama SLM (if installed & running locally on port 11434)
+    try:
+        ollama_model = load_local_env_var("OLLAMA_MODEL", "qwen2.5:1.5b")
+        r = requests.post(
+            "http://127.0.0.1:11434/api/generate",
+            json={
+                "model": ollama_model,
+                "prompt": f"{system_prompt}\nNgười dùng nói: {command_text}",
+                "format": "json",
+                "stream": False,
+            },
+            timeout=3.5,
+        )
+        if r.status_code == 200:
+            raw_out = (r.json().get("response") or "").strip()
+            parsed = _extract_json_object(raw_out)
+            if parsed and parsed.get("reply"):
+                return {
+                    "lamp_cmd": _validate_ai_lamp_cmd(parsed.get("lamp_cmd")),
+                    "action": str(parsed.get("action") or f"AI Ollama ({ollama_model})")[:80],
+                    "reply": str(parsed.get("reply")).strip()[:240],
+                    "intent_tag": "ai_ollama",
+                }
+            if raw_out:
+                return {"lamp_cmd": None, "action": "AI Ollama trả lời", "reply": raw_out[:210], "intent_tag": "ai_ollama"}
+    except Exception:
+        pass
+
+    return None
+
+
+def _has_negation_for(cmd: str, verb_pattern: str) -> bool:
+    """Detect Vietnamese negation right before an action verb (e.g. 'đừng tắt đèn', 'không cần bật đèn')."""
+    neg_pat = r"(?:đừng|đừng có|không|không cần|không muốn|khỏi|chưa cần|chưa muốn)\s+(?:\w+\s+){0,2}(?:" + verb_pattern + r")"
+    return re.search(neg_pat, cmd) is not None
+
+
+def interpret_vietnamese_command(command_text: str, telemetry: dict, context: dict = None, allow_llm: bool = True):
+    """
+    Hybrid 2-Tier Vietnamese Smart-Lamp Command & Context Interpreter:
+      Layer 0: Homophone disambiguation & spoken-number normalization
+      Layer 1: Fast Path (~1ms) with Negation Guard, Undo Memory, Situational Eye-Care,
+               Follow-up Context, Multi-Intent Compound Control & Live Sensor Queries
+      Layer 2: Structured AI LLM (Gemini API / Local Ollama) with full sensor & dialogue context
     Returns dict: {"lamp_cmd": (pwr, br, cct, mode) or None, "action": str, "reply": str}
     """
-    cmd = (command_text or "").strip().lower()
-    curr_br = int(telemetry.get("brightness", 80) or 80)
+    cmd = disambiguate_vietnamese_homophones(command_text)
+    ctx = context or {}
+    curr_pwr = 1 if (telemetry.get("lamp_power", telemetry.get("brightness", 0) > 0)) else 0
+    curr_br = int(telemetry.get("brightness", 80) or 0)
     curr_cct = int(telemetry.get("cct", 4000) or 4000)
     curr_mode = int(telemetry.get("mode", 0) or 0)
+    prev_cmd = ctx.get("prev_lamp_cmd")
+    last_intent = ctx.get("last_intent", "")
 
-    # 1. Sensor & Status Queries (using live ESP32 telemetry)
+    # 1. Undo / Previous State Memory ("quay lại chế độ cũ", "như cũ", "hoàn tác")
+    if any(k in cmd for k in ["chế độ cũ", "quay lại như cũ", "quay lại", "như cũ", "hoàn tác", "như ban nãy", "như nãy"]):
+        if prev_cmd and len(prev_cmd) == 4:
+            p_pwr, p_br, p_cct, p_md = prev_cmd
+            state_desc = f"mức sáng {p_br}%, nhiệt màu {p_cct}K" if p_pwr else "tắt đèn"
+            return {
+                "lamp_cmd": (p_pwr, p_br, p_cct, p_md),
+                "action": f"Khôi phục trạng thái cũ ({state_desc})",
+                "reply": f"Đã khôi phục lại trạng thái trước đó của đèn với {state_desc}.",
+                "intent_tag": "undo",
+            }
+        return {
+            "lamp_cmd": None,
+            "action": "Chưa có trạng thái cũ để khôi phục",
+            "reply": "Hiện chưa có trạng thái đèn trước đó để quay lại.",
+            "intent_tag": "undo",
+        }
+
+    # 2. Negation Guard (prevent 'đừng tắt đèn' / 'không cần bật đèn' from executing opposite!)
+    if _has_negation_for(cmd, r"tắt|ngắt"):
+        return {
+            "lamp_cmd": None,
+            "action": "Giữ nguyên đèn (phát hiện phủ định 'không/đừng tắt')",
+            "reply": "Vâng, tôi sẽ giữ nguyên đèn và không tắt.",
+            "intent_tag": "negation",
+        }
+    if _has_negation_for(cmd, r"bật|mở"):
+        return {
+            "lamp_cmd": None,
+            "action": "Giữ nguyên đèn (phát hiện phủ định 'không/đừng bật')",
+            "reply": "Vâng, tôi sẽ không bật đèn.",
+            "intent_tag": "negation",
+        }
+    if _has_negation_for(cmd, r"giảm|tăng|chỉnh|đổi"):
+        return {
+            "lamp_cmd": None,
+            "action": "Giữ nguyên cài đặt đèn (phát hiện câu phủ định)",
+            "reply": "Vâng, tôi giữ nguyên cài đặt ánh sáng hiện tại.",
+            "intent_tag": "negation",
+        }
+
+    # 3. Live Sensor & Status Queries (using real-time ESP32 telemetry)
     if any(k in cmd for k in ["nhiệt độ", "độ ẩm", "bao nhiêu độ", "nóng không", "thời tiết phòng"]):
         t = float(telemetry.get("temperature", 0.0))
         h = float(telemetry.get("humidity", 0.0))
@@ -350,6 +724,17 @@ def interpret_vietnamese_command(command_text: str, telemetry: dict):
             "lamp_cmd": None,
             "action": f"Đọc cảm biến BME280 ({t:.1f}°C, {h:.0f}%)",
             "reply": f"Nhiệt độ phòng hiện tại là {t:.1f} độ C và độ ẩm là {h:.0f} phần trăm.",
+            "intent_tag": "sensor_env",
+        }
+
+    if any(k in cmd for k in ["ánh sáng phòng", "độ sáng phòng", "bao nhiêu lux", "phòng có tối", "phòng có sáng"]):
+        lux = float(telemetry.get("lux", 0.0))
+        desc = "khá tối" if lux < 40 else ("vừa phải" if lux < 180 else "đủ sáng")
+        return {
+            "lamp_cmd": None,
+            "action": f"Đọc cảm biến BH1750 ({lux:.0f} Lux)",
+            "reply": f"Cường độ ánh sáng quanh bàn hiện là {lux:.0f} lux, không gian đang {desc}.",
+            "intent_tag": "sensor_lux",
         }
 
     if any(k in cmd for k in ["tư thế", "khoảng cách", "ngồi gần", "cúi sát", "ngồi đúng"]):
@@ -364,6 +749,7 @@ def interpret_vietnamese_command(command_text: str, telemetry: dict):
             "lamp_cmd": None,
             "action": f"Kiểm tra tư thế ToF ({dist:.1f} cm)",
             "reply": f"Khoảng cách hiện tại là {dist:.0f} centimet. {advice}",
+            "intent_tag": "sensor_tof",
         }
 
     if any(k in cmd for k in ["học được bao lâu", "ngồi bao lâu", "thời gian học", "mấy phút rồi"]):
@@ -379,6 +765,7 @@ def interpret_vietnamese_command(command_text: str, telemetry: dict):
             "lamp_cmd": None,
             "action": f"Đọc bộ đếm thời gian học ({mins} phút)",
             "reply": reply,
+            "intent_tag": "sensor_study",
         }
 
     if any(k in cmd for k in ["pin", "còn bao nhiêu phần trăm", "sạc chưa", "nguồn điện"]):
@@ -395,6 +782,7 @@ def interpret_vietnamese_command(command_text: str, telemetry: dict):
             "lamp_cmd": None,
             "action": f"Đọc nguồn INA219 ({soc}%)",
             "reply": reply,
+            "intent_tag": "sensor_power",
         }
 
     if any(k in cmd for k in ["mấy giờ", "bây giờ là mấy giờ", "thời gian hiện tại"]):
@@ -403,129 +791,187 @@ def interpret_vietnamese_command(command_text: str, telemetry: dict):
             "lamp_cmd": None,
             "action": f"Xem giờ ({time.strftime('%H:%M')})",
             "reply": f"Bây giờ là {now_hm}.",
+            "intent_tag": "time",
         }
 
-    # 2. Explicit Brightness Percentage (e.g. "độ sáng 60%", "chỉnh sáng 30 phần trăm")
+    # 4. Natural Situational / Eye-Comfort Context (Implicit Intents)
+    if any(k in cmd for k in ["chói mắt", "chói quá", "sáng quá", "lóa mắt", "hơi chói", "chói lắm"]):
+        base_br = curr_br if curr_br > 0 else 80
+        br = max(25, base_br - 25)
+        cct = 3500 if curr_cct >= 4500 else curr_cct
+        return {
+            "lamp_cmd": (1, br, cct, 5),
+            "action": f"Dịu sáng chống chói ({br}%, {cct}K)",
+            "reply": f"Tôi đã giảm độ sáng xuống {br} phần trăm và chỉnh ánh sáng dịu hơn để đỡ chói mắt.",
+            "intent_tag": "dimmer",
+        }
+
+    if any(k in cmd for k in ["tối quá", "mờ quá", "không thấy đường", "không thấy chữ", "tối om", "hơi tối"]):
+        base_br = curr_br if curr_br > 0 else 50
+        br = min(100, max(75, base_br + 25))
+        cct = 4500 if curr_cct < 3500 else curr_cct
+        return {
+            "lamp_cmd": (1, br, cct, 5),
+            "action": f"Tăng sáng bù tối ({br}%, {cct}K)",
+            "reply": f"Tôi đã tăng độ sáng lên {br} phần trăm để bạn nhìn rõ hơn.",
+            "intent_tag": "brighter",
+        }
+
+    if any(k in cmd for k in ["mỏi mắt", "nhức mắt", "đau mắt", "cay mắt", "dịu mắt"]):
+        mins = int(telemetry.get("session_sec", 0)) // 60
+        extra = f" Bạn đã ngồi học {mins} phút rồi, nhớ nhìn ra xa thư giãn mắt nhé." if mins >= 25 else ""
+        return {
+            "lamp_cmd": (1, 55, 3500, 3),
+            "action": "Ánh sáng dịu bảo vệ mắt (55%, 3500K)",
+            "reply": f"Tôi đã chuyển sang ánh sáng vàng dịu 3500K mức 55 phần trăm để giúp mắt dễ chịu hơn.{extra}",
+            "intent_tag": "warmer",
+        }
+
+    # 5. Follow-up Contextual Continuation ("thêm chút nữa", "nữa đi", "nữa")
+    if any(k in cmd for k in ["thêm chút nữa", "chút nữa", "nữa đi", "mạnh hơn chút"]) and last_intent in (
+        "brighter",
+        "dimmer",
+        "warmer",
+        "cooler",
+    ):
+        if last_intent == "brighter":
+            br = min(100, max(20, curr_br) + 15)
+            return {
+                "lamp_cmd": (1, br, curr_cct, 5),
+                "action": f"Tăng sáng tiếp ({br}%)",
+                "reply": f"Đã tăng độ sáng thêm lên {br} phần trăm.",
+                "intent_tag": "brighter",
+            }
+        if last_intent == "dimmer":
+            br = max(10, curr_br - 15)
+            return {
+                "lamp_cmd": (1, br, curr_cct, 5),
+                "action": f"Giảm sáng tiếp ({br}%)",
+                "reply": f"Đã giảm độ sáng thêm xuống {br} phần trăm.",
+                "intent_tag": "dimmer",
+            }
+        if last_intent == "warmer":
+            cct = max(2700, curr_cct - 500)
+            return {
+                "lamp_cmd": (1, max(20, curr_br), cct, 5),
+                "action": f"Chỉnh ấm thêm ({cct}K)",
+                "reply": f"Đã chỉnh ánh sáng ấm thêm ở mức {cct}K.",
+                "intent_tag": "warmer",
+            }
+        if last_intent == "cooler":
+            cct = min(6500, curr_cct + 500)
+            return {
+                "lamp_cmd": (1, max(20, curr_br), cct, 5),
+                "action": f"Chỉnh trắng thêm ({cct}K)",
+                "reply": f"Đã chỉnh ánh sáng trắng hơn ở mức {cct}K.",
+                "intent_tag": "cooler",
+            }
+
+    # 6. Multi-Intent Compound Control (combines Preset + Explicit % Brightness + Warm/Cool CCT + Power!)
     m_pct = re.search(r"(\d{1,3})\s*(%|phần trăm)", cmd)
-    if m_pct and any(k in cmd for k in ["sáng", "đèn", "mức", "chỉnh", "đặt"]):
-        br = max(5, min(100, int(m_pct.group(1))))
+    explicit_br = max(5, min(100, int(m_pct.group(1)))) if m_pct else None
+
+    preset_hit = None
+    if any(k in cmd for k in ["học bài", "học tập", "chế độ học", "ôn thi", "tập trung"]):
+        preset_hit = ("Học Tập", 80, 5000, 0, "Đã chuyển sang chế độ Học Tập với độ sáng 80 phần trăm và ánh sáng trắng 5000K.")
+    elif any(k in cmd for k in ["đọc sách", "chế độ đọc"]):
+        preset_hit = ("Đọc Sách", 70, 4000, 1, "Đã bật chế độ Đọc Sách ánh sáng trung tính 4000K giúp dịu mắt.")
+    elif any(k in cmd for k in ["máy tính", "làm việc", "code", "lập trình"]):
+        preset_hit = ("Máy Tính", 40, 4000, 2, "Đã chuyển sang chế độ Máy Tính độ sáng 40 phần trăm để giảm chói màn hình.")
+    elif any(k in cmd for k in ["thư giãn", "nghỉ ngơi", "chill"]):
+        preset_hit = ("Thư Giãn", 35, 3000, 3, "Đã bật chế độ Thư Giãn với ánh sáng vàng ấm 3000K nhẹ nhàng.")
+    elif any(k in cmd for k in ["ban đêm", "đèn ngủ", "đi ngủ", "ngủ thôi", "buồn ngủ"]):
+        preset_hit = ("Ban Đêm", 10, 2700, 4, "Đã chuyển sang chế độ Ban Đêm dịu nhẹ 10 phần trăm. Chúc bạn ngủ ngon.")
+
+    want_warm = any(k in cmd for k in ["vàng ấm", "ánh sáng vàng", "màu vàng", "ấm hơn", "màu ấm", "vàng dịu"])
+    want_cool = any(k in cmd for k in ["trắng lạnh", "ánh sáng trắng", "màu trắng", "lạnh hơn", "trắng sáng", "màu lạnh"])
+    want_brighter = any(k in cmd for k in ["tăng sáng", "sáng hơn", "sáng lên", "tăng độ sáng", "sáng thêm"])
+    want_dimmer = any(k in cmd for k in ["giảm sáng", "tối hơn", "giảm độ sáng", "bớt sáng", "giảm bớt", "dịu bớt"])
+    want_off = any(k in cmd for k in ["tắt đèn", "tắt đi", "tắt nguồn", "tắt"])
+    want_on = any(k in cmd for k in ["bật đèn", "mở đèn", "bật lên", "bật"])
+
+    # Pure preset (no extra % or color override)
+    if preset_hit and explicit_br is None and not want_warm and not want_cool and not want_brighter and not want_dimmer:
+        p_name, p_br, p_cct, p_md, p_reply = preset_hit
         return {
-            "lamp_cmd": (1, br, curr_cct, 5),
-            "action": f"Chỉnh độ sáng {br}% ({curr_cct}K)",
-            "reply": f"Đã chỉnh độ sáng đèn thành {br} phần trăm.",
+            "lamp_cmd": (1, p_br, p_cct, p_md),
+            "action": f"Chế độ {p_name} ({p_br}%, {p_cct}K)",
+            "reply": p_reply,
+            "intent_tag": f"preset_{p_md}",
         }
 
-    # 3. Lighting Presets
-    if any(k in cmd for k in ["học bài", "học tập", "chế độ học"]):
+    # Any combination of explicit %, preset override, warm/cool, brighter/dimmer
+    if explicit_br is not None or preset_hit or want_warm or want_cool or want_brighter or want_dimmer:
+        target_br = curr_br if curr_br > 0 else 50
+        target_cct = curr_cct
+        target_mode = 5
+        intent_tag = "adjust"
+        desc_parts = []
+
+        if preset_hit:
+            p_name, p_br, p_cct, p_md, _ = preset_hit
+            target_br, target_cct, target_mode = p_br, p_cct, p_md
+            desc_parts.append(f"chế độ {p_name}")
+
+        if explicit_br is not None:
+            target_br = explicit_br
+            desc_parts.append(f"độ sáng {target_br} phần trăm")
+            intent_tag = "brighter" if target_br >= curr_br else "dimmer"
+        elif want_brighter:
+            target_br = min(100, max(20, target_br) + 20)
+            desc_parts.append(f"tăng sáng lên {target_br} phần trăm")
+            intent_tag = "brighter"
+        elif want_dimmer:
+            target_br = max(10, target_br - 20)
+            desc_parts.append(f"giảm sáng còn {target_br} phần trăm")
+            intent_tag = "dimmer"
+
+        if want_warm:
+            target_cct = 2700
+            desc_parts.append("ánh sáng vàng ấm 2700K")
+            intent_tag = "warmer"
+        elif want_cool:
+            target_cct = 6000
+            desc_parts.append("ánh sáng trắng lạnh 6000K")
+            intent_tag = "cooler"
+
+        summary = ", ".join(desc_parts) if desc_parts else f"độ sáng {target_br}%, {target_cct}K"
         return {
-            "lamp_cmd": (1, 80, 5000, 0),
-            "action": "Chế độ Học Tập (80%, 5000K)",
-            "reply": "Đã chuyển sang chế độ Học Tập với độ sáng 80 phần trăm và ánh sáng trắng 5000K.",
+            "lamp_cmd": (1, target_br, target_cct, target_mode),
+            "action": f"Chỉnh đèn ({target_br}%, {target_cct}K)",
+            "reply": f"Đã chỉnh đèn sang {summary}.",
+            "intent_tag": intent_tag,
         }
 
-    if any(k in cmd for k in ["đọc sách", "chế độ đọc"]):
-        return {
-            "lamp_cmd": (1, 70, 4000, 1),
-            "action": "Chế độ Đọc Sách (70%, 4000K)",
-            "reply": "Đã bật chế độ Đọc Sách ánh sáng trung tính 4000K giúp dịu mắt.",
-        }
-
-    if any(k in cmd for k in ["máy tính", "làm việc", "code", "lập trình"]):
-        return {
-            "lamp_cmd": (1, 40, 4000, 2),
-            "action": "Chế độ Máy Tính (40%, 4000K)",
-            "reply": "Đã chuyển sang chế độ Máy Tính độ sáng 40 phần trăm để giảm chói màn hình.",
-        }
-
-    if any(k in cmd for k in ["thư giãn", "nghỉ ngơi", "chill"]):
-        return {
-            "lamp_cmd": (1, 35, 3000, 3),
-            "action": "Chế độ Thư Giãn (35%, 3000K)",
-            "reply": "Đã bật chế độ Thư Giãn với ánh sáng vàng ấm 3000K nhẹ nhàng.",
-        }
-
-    if any(k in cmd for k in ["ban đêm", "đèn ngủ", "đi ngủ", "ngủ thôi"]):
-        return {
-            "lamp_cmd": (1, 10, 2700, 4),
-            "action": "Chế độ Ban Đêm (10%, 2700K)",
-            "reply": "Đã chuyển sang chế độ Ban Đêm dịu nhẹ 10 phần trăm. Chúc bạn ngủ ngon.",
-        }
-
-    # 4. Color Temperature & Brightness Adjustments
-    if any(k in cmd for k in ["vàng ấm", "ánh sáng vàng", "màu vàng", "ấm hơn"]):
-        br = max(20, curr_br)
-        return {
-            "lamp_cmd": (1, br, 2700, 5),
-            "action": f"Nhiệt màu Vàng Ấm 2700K ({br}%)",
-            "reply": "Đã chuyển sang ánh sáng vàng ấm 2700K.",
-        }
-
-    if any(k in cmd for k in ["trắng lạnh", "ánh sáng trắng", "màu trắng", "lạnh hơn"]):
-        br = max(20, curr_br)
-        return {
-            "lamp_cmd": (1, br, 6000, 5),
-            "action": f"Nhiệt màu Trắng Lạnh 6000K ({br}%)",
-            "reply": "Đã chuyển sang ánh sáng trắng sáng 6000K.",
-        }
-
-    if any(k in cmd for k in ["tăng sáng", "sáng hơn", "sáng lên", "tăng độ sáng"]):
-        br = min(100, max(20, curr_br) + 20)
-        return {
-            "lamp_cmd": (1, br, curr_cct, 5),
-            "action": f"Tăng độ sáng lên {br}%",
-            "reply": f"Đã tăng độ sáng đèn lên {br} phần trăm.",
-        }
-
-    if any(k in cmd for k in ["giảm sáng", "tối hơn", "giảm độ sáng", "bớt sáng"]):
-        br = max(10, curr_br - 20)
-        return {
-            "lamp_cmd": (1, br, curr_cct, 5),
-            "action": f"Giảm độ sáng xuống {br}%",
-            "reply": f"Đã giảm độ sáng đèn xuống còn {br} phần trăm.",
-        }
-
-    # 5. Power ON / OFF
-    if any(k in cmd for k in ["tắt đèn", "tắt đi", "tắt nguồn", "tắt"]):
+    # 7. Simple Power OFF / ON
+    if want_off:
         return {
             "lamp_cmd": (0, 0, curr_cct, curr_mode),
             "action": "Tắt đèn bàn",
             "reply": "Đã tắt đèn bàn.",
+            "intent_tag": "power_off",
         }
 
-    if any(k in cmd for k in ["bật đèn", "mở đèn", "bật lên", "bật"]):
+    if want_on:
         br = max(50, curr_br) if curr_br == 0 else curr_br
         return {
             "lamp_cmd": (1, br, curr_cct, curr_mode),
             "action": f"Bật đèn ({br}%, {curr_cct}K)",
             "reply": f"Đã bật đèn ở mức sáng {br} phần trăm.",
+            "intent_tag": "power_on",
         }
 
-    # 6. Optional Local Ollama Fallback (short timeout, never blocks long)
-    if HAS_REQUESTS:
-        try:
-            r = requests.post(
-                "http://127.0.0.1:11434/api/generate",
-                json={
-                    "model": "qwen2.5:1.5b",
-                    "prompt": (
-                        "Bạn là trợ lý đèn bàn thông minh nói tiếng Việt ngắn gọn tối đa 2 câu, "
-                        f"không dùng ký hiệu đặc biệt. Người dùng hỏi: {command_text}"
-                    ),
-                    "stream": False,
-                },
-                timeout=3.0,
-            )
-            if r.status_code == 200:
-                ans = (r.json().get("response") or "").strip()
-                if ans:
-                    return {"lamp_cmd": None, "action": "Trả lời câu hỏi", "reply": ans[:210]}
-        except Exception:
-            pass
+    # 8. Layer 2: Structured AI LLM Fallback (Google Gemini API or Local Ollama) with Full Context
+    if allow_llm:
+        ai_res = call_ai_llm_with_context(command_text, telemetry, ctx.get("dialogue_history"))
+        if ai_res:
+            return ai_res
 
     return {
         "lamp_cmd": None,
         "action": f"Nhận câu nói: {command_text}",
-        "reply": "Tôi đã nghe rõ nhưng chưa có lệnh phù hợp. Bạn có thể nói bật đèn, tắt đèn, học bài, đọc sách hoặc hỏi nhiệt độ phòng.",
+        "reply": "Tôi đã nghe rõ nhưng chưa có lệnh phù hợp. Bạn có thể nói bật đèn, tắt đèn, học bài, đọc sách, chói quá hoặc hỏi nhiệt độ phòng.",
+        "intent_tag": "unknown",
     }
 
 
@@ -595,11 +1041,11 @@ class LanDiscoveryManager:
 
     def stream_pcm_to_lamp_speaker(self, pcm_bytes: bytes):
         """
-        Stream arbitrary-length 16kHz 16-bit mono PCM to ESP32 MAX98357A over UDP 12347.
-        Chunked pacing (~13ms per 512-byte chunk = 16ms audio) matches ESP32 direct I2S streaming
-        with zero 1-second limit and zero buffer underrun/overrun.
+        Deliver arbitrary-length 16kHz 16-bit mono PCM losslessly to ESP32 MAX98357A.
+        Signals [VOICE_PULL:16000:<bytes>] via UDP 12347 so ESP32 pulls exact PCM over TCP (/api/tts_pcm)
+        with zero LwIP UDP packet drops and full TCP flow control.
         """
-        global g_speaker_mute_until
+        global g_speaker_mute_until, g_latest_tts_pcm
         if not pcm_bytes or len(pcm_bytes) < 4:
             return False
         with g_lock:
@@ -611,28 +1057,15 @@ class LanDiscoveryManager:
         duration_sec = total_bytes / float(AUDIO_SAMPLE_RATE * 2)
 
         with g_speaker_lock:
-            g_speaker_mute_until = time.time() + duration_sec + 1.0
+            g_latest_tts_pcm = pcm_bytes[:total_bytes]
+            g_speaker_mute_until = time.time() + duration_sec + 1.2
             try:
-                header = f"[VOICE_START:{AUDIO_SAMPLE_RATE}:{total_bytes}]\n".encode("utf-8")
+                header = f"[VOICE_PULL:{AUDIO_SAMPLE_RATE}:{total_bytes}]\n".encode("utf-8")
                 self.sock.sendto(header, (target_ip, UDP_SPEAKER_PORT))
-                time.sleep(0.025)
-
-                chunk_size = 512  # 512 bytes = 256 samples = 16.0ms of 16kHz 16-bit mono
-                # Pre-fill first 4KB (~128ms) quickly so ESP32 starts I2S cleanly
-                prefill_end = min(total_bytes, 4096)
-                for offset in range(0, prefill_end, chunk_size):
-                    self.sock.sendto(pcm_bytes[offset : min(offset + chunk_size, total_bytes)], (target_ip, UDP_SPEAKER_PORT))
-                    time.sleep(0.004)
-
-                # Pace remaining chunks in real time (~13.5ms per 16ms chunk)
-                for offset in range(prefill_end, total_bytes, chunk_size):
-                    self.sock.sendto(pcm_bytes[offset : min(offset + chunk_size, total_bytes)], (target_ip, UDP_SPEAKER_PORT))
-                    time.sleep(0.0135)
-
-                print(f"[SPEAKER UDP] Streamed {total_bytes} bytes ({duration_sec:.2f}s) to {target_ip}:{UDP_SPEAKER_PORT}")
+                print(f"[SPEAKER TCP-PULL] Signaled {total_bytes} bytes ({duration_sec:.2f}s) to {target_ip}:{UDP_SPEAKER_PORT}")
                 return True
             except Exception as e:
-                print(f"[SPEAKER UDP] Stream error: {e}")
+                print(f"[SPEAKER TCP-PULL] Signal error: {e}")
                 return False
 
     def discovery_worker(self):
@@ -701,10 +1134,10 @@ def record_and_broadcast_voice_event(lan_mgr, cmd: str, reply: str, action: str,
 
 
 def handle_recognized_speech_text(lan_mgr, raw_text: str, force_command: bool = False):
-    """Apply Alexa-style wake-word gating, execute lamp command, and stream reply to lamp speaker."""
-    global g_wake_window_until
+    """Apply Alexa-style wake-word gating, execute lamp command with context/undo memory, and stream reply."""
+    global g_wake_window_until, g_speaker_mute_until, g_prev_lamp_cmd, g_last_adjust_intent
     now = time.time()
-    text = (raw_text or "").strip()
+    text = disambiguate_vietnamese_homophones(raw_text)
     if not text:
         return
 
@@ -713,6 +1146,7 @@ def handle_recognized_speech_text(lan_mgr, raw_text: str, force_command: bool = 
 
     if has_wake and not remainder and not force_command:
         g_wake_window_until = now + 8.0
+        g_speaker_mute_until = now + 1.25  # Prevent wake-chime echo from polluting the 8s command window
         lan_mgr.send_lamp_command("PLAY_CHIME")
         record_and_broadcast_voice_event(
             lan_mgr,
@@ -730,16 +1164,35 @@ def handle_recognized_speech_text(lan_mgr, raw_text: str, force_command: bool = 
         target_cmd = remainder if (has_wake and remainder) else text
         with g_lock:
             telemetry_copy = dict(g_lamp_state["telemetry"])
-        result = interpret_vietnamese_command(target_cmd, telemetry_copy)
+            ctx_copy = {
+                "prev_lamp_cmd": g_prev_lamp_cmd,
+                "last_intent": g_last_adjust_intent,
+                "dialogue_history": list(g_dialogue_memory),
+            }
+        result = interpret_vietnamese_command(target_cmd, telemetry_copy, context=ctx_copy)
 
         if result["lamp_cmd"] is not None:
             pwr, br, cct, md = result["lamp_cmd"]
-            lan_mgr.send_lamp_command(f"[SET_LAMP:{pwr}:{br}:{cct}:{md}]")
             with g_lock:
+                # Snapshot previous lamp state before overwriting (enables "quay lại chế độ cũ"!)
+                old_pwr = 1 if telemetry_copy.get("lamp_power", telemetry_copy.get("brightness", 0) > 0) else 0
+                old_br = int(telemetry_copy.get("brightness", 0) or 0)
+                old_cct = int(telemetry_copy.get("cct", 4000) or 4000)
+                old_md = int(telemetry_copy.get("mode", 0) or 0)
+                if (old_pwr, old_br, old_cct, old_md) != (pwr, br, cct, md):
+                    g_prev_lamp_cmd = (old_pwr, old_br, old_cct, old_md)
                 g_lamp_state["telemetry"]["lamp_power"] = pwr
                 g_lamp_state["telemetry"]["brightness"] = br
                 g_lamp_state["telemetry"]["cct"] = cct
                 g_lamp_state["telemetry"]["mode"] = md
+            lan_mgr.send_lamp_command(f"[SET_LAMP:{pwr}:{br}:{cct}:{md}]")
+
+        tag = result.get("intent_tag", "")
+        with g_lock:
+            if tag in ("brighter", "dimmer", "warmer", "cooler"):
+                g_last_adjust_intent = tag
+            if result.get("reply"):
+                g_dialogue_memory.append((target_cmd, result["reply"]))
 
         record_and_broadcast_voice_event(
             lan_mgr,
@@ -762,8 +1215,8 @@ def handle_recognized_speech_text(lan_mgr, raw_text: str, force_command: bool = 
         print(f"[VOICE] Ignored casual speech (no wake word): '{text}'")
 
 
-def process_inmp441_utterance(lan_mgr, raw_pcm: bytes):
-    """Run Vietnamese STT on a captured INMP441 utterance from ESP32."""
+def process_inmp441_utterance(lan_mgr, raw_pcm: bytes, force_command: bool = False):
+    """Run Vietnamese N-Best Google STT + homophone disambiguation on a captured INMP441 utterance."""
     if not HAS_SR:
         print("[VOICE] speech_recognition not installed; cannot transcribe INMP441 utterance.")
         return
@@ -781,12 +1234,30 @@ def process_inmp441_utterance(lan_mgr, raw_pcm: bytes):
     try:
         with sr.AudioFile(wav_buf) as source:
             audio_data = recognizer.record(source)
-        text = recognizer.recognize_google(audio_data, language="vi-VN")
+        raw_stt = recognizer.recognize_google(audio_data, language="vi-VN", show_all=True)
+        text = select_best_vietnamese_transcript(raw_stt)
         if text:
-            print(f"[STT INMP441] Recognized: '{text}'")
-            handle_recognized_speech_text(lan_mgr, text)
+            print(f"[STT INMP441] Best N-Best transcript (ptt={force_command}): '{text}'")
+            handle_recognized_speech_text(lan_mgr, text, force_command=force_command)
+        elif force_command:
+            record_and_broadcast_voice_event(
+                lan_mgr,
+                cmd="(Không nghe rõ)",
+                reply="Tôi chưa nghe rõ lệnh của bạn, bạn nói lại gần mic giúp tôi nhé.",
+                action="Bấm nói — Không nhận diện được lời nói",
+                event_type="ignore",
+                speak=False,
+            )
     except sr.UnknownValueError:
-        pass
+        if force_command:
+            record_and_broadcast_voice_event(
+                lan_mgr,
+                cmd="(Không nghe rõ)",
+                reply="Tôi chưa nghe rõ lệnh của bạn, bạn nói lại gần mic giúp tôi nhé.",
+                action="Bấm nói — Không nhận diện được lời nói",
+                event_type="ignore",
+                speak=False,
+            )
     except Exception as e:
         print(f"[STT INMP441] Recognition error: {e}")
 
@@ -794,8 +1265,10 @@ def process_inmp441_utterance(lan_mgr, raw_pcm: bytes):
 def udp_audio_receiver(lan_mgr):
     """
     Listens EXCLUSIVELY on UDP 12345 for 16kHz 16-bit mono PCM streamed from ESP32 INMP441.
+    Uses adaptive noise-floor VAD + 110Hz HPF so room noise never slices sentences at 6.5s.
     Never opens laptop or browser microphone.
     """
+    global g_ptt_listen_until
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -805,11 +1278,22 @@ def udp_audio_receiver(lan_mgr):
     sock.settimeout(0.5)
     print(f"[SERVER] Hardware INMP441 Audio Listener bound to UDP port {UDP_AUDIO_PORT} (Single Mic Mode)")
 
-    pre_roll = collections.deque(maxlen=8)
+    pre_roll = collections.deque(maxlen=10)
     speech_buf = bytearray()
     is_speaking = False
+    ptt_session_active = False
+    ptt_heard_voice = False
     silence_pkts = 0
     speech_start_ts = 0.0
+    noise_floor_rms = 85.0
+
+    def _dispatch_utterance(buf_bytes: bytes, force_cmd: bool):
+        if len(buf_bytes) >= int(AUDIO_SAMPLE_RATE * 2 * 0.35):
+            threading.Thread(
+                target=process_inmp441_utterance,
+                args=(lan_mgr, buf_bytes, force_cmd),
+                daemon=True,
+            ).start()
 
     while True:
         try:
@@ -828,10 +1312,13 @@ def udp_audio_receiver(lan_mgr):
             if is_speaking and (now - speech_start_ts >= 0.45):
                 payload = bytes(speech_buf)
                 speech_buf.clear()
+                was_ptt = ptt_session_active
                 is_speaking = False
+                ptt_session_active = False
+                ptt_heard_voice = False
                 silence_pkts = 0
-                if len(payload) >= int(AUDIO_SAMPLE_RATE * 2 * 0.38):
-                    threading.Thread(target=process_inmp441_utterance, args=(lan_mgr, payload), daemon=True).start()
+                g_ptt_listen_until = 0.0
+                _dispatch_utterance(payload, was_ptt)
             continue
         except Exception:
             time.sleep(0.1)
@@ -844,17 +1331,27 @@ def udp_audio_receiver(lan_mgr):
         if now < g_speaker_mute_until:
             # Drop self-echo while lamp speaker is playing
             is_speaking = False
+            ptt_session_active = False
+            ptt_heard_voice = False
             speech_buf.clear()
             continue
 
-        peak, rms, wave_pts, spec_bins = compute_pcm_metrics(data)
-        is_voice = (peak >= 420 and rms >= 22.0) or (rms >= 38.0)
+        clean_pkt = highpass_filter_pcm(data, cutoff_hz=110.0)
+        peak, rms, wave_pts, spec_bins = compute_pcm_metrics(clean_pkt)
+        rms_thresh = max(95.0, noise_floor_rms * 1.75)
+        peak_thresh = max(320, int(noise_floor_rms * 3.6))
+        is_voice = (rms >= rms_thresh) or (peak >= peak_thresh and rms >= noise_floor_rms * 1.35)
 
+        if not is_speaking and not is_voice:
+            noise_floor_rms = max(35.0, min(260.0, noise_floor_rms * 0.94 + rms * 0.06))
+
+        is_loopback = addr[0] in ("127.0.0.1", "::1")
         with g_lock:
-            g_lamp_state["is_connected"] = True
-            if not g_lamp_state["lamp_ip"]:
-                g_lamp_state["lamp_ip"] = addr[0]
-            g_lamp_state["last_seen_ts"] = now
+            if not is_loopback:
+                g_lamp_state["is_connected"] = True
+                if not g_lamp_state["lamp_ip"]:
+                    g_lamp_state["lamp_ip"] = addr[0]
+                g_lamp_state["last_seen_ts"] = now
             g_lamp_state["mic"]["online"] = True
             g_lamp_state["mic"]["peak"] = peak
             g_lamp_state["mic"]["rms"] = round(rms, 1)
@@ -863,10 +1360,25 @@ def udp_audio_receiver(lan_mgr):
             g_lamp_state["mic"]["waveform"] = wave_pts
             g_lamp_state["mic"]["spectrogram"] = spec_bins
 
+        ptt_active_now = (now < g_ptt_listen_until)
+
+        if ptt_active_now and not ptt_session_active:
+            ptt_session_active = True
+            ptt_heard_voice = is_voice
+            is_speaking = True
+            speech_start_ts = now
+            speech_buf.clear()
+            for pr in pre_roll:
+                speech_buf.extend(pr)
+            speech_buf.extend(data)
+            silence_pkts = 0
+            continue
+
         if not is_speaking:
             pre_roll.append(data)
             if is_voice:
                 is_speaking = True
+                ptt_session_active = False
                 speech_start_ts = now
                 speech_buf.clear()
                 for pr in pre_roll:
@@ -877,17 +1389,29 @@ def udp_audio_receiver(lan_mgr):
             speech_buf.extend(data)
             if is_voice:
                 silence_pkts = 0
+                if ptt_session_active:
+                    ptt_heard_voice = True
             else:
                 silence_pkts += 1
 
             dur = now - speech_start_ts
-            if (silence_pkts >= 18 and dur >= 0.45) or (dur >= 6.5):
+            if ptt_session_active:
+                done_ptt = (ptt_heard_voice and silence_pkts >= 20 and dur >= 0.8) or (now >= g_ptt_listen_until) or (dur >= 5.0)
+                if done_ptt:
+                    payload = bytes(speech_buf)
+                    speech_buf.clear()
+                    is_speaking = False
+                    ptt_session_active = False
+                    ptt_heard_voice = False
+                    silence_pkts = 0
+                    g_ptt_listen_until = 0.0
+                    _dispatch_utterance(payload, True)
+            elif (silence_pkts >= 24 and dur >= 0.55) or (dur >= 5.5):
                 payload = bytes(speech_buf)
                 speech_buf.clear()
                 is_speaking = False
                 silence_pkts = 0
-                if len(payload) >= int(AUDIO_SAMPLE_RATE * 2 * 0.38):
-                    threading.Thread(target=process_inmp441_utterance, args=(lan_mgr, payload), daemon=True).start()
+                _dispatch_utterance(payload, False)
 
 
 def udp_telemetry_listener(lan_mgr):
@@ -1131,7 +1655,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 </div>
             </div>
             <form class="cmd-form" onsubmit="sendTestVoiceCmd(event)">
-                <input id="testCmdInput" class="cmd-input" type="text" placeholder="Gửi thử câu lệnh văn bản để kiểm tra phản hồi loa &amp; Dashboard (vd: Đèn ơi, nhiệt độ phòng bao nhiêu?)">
+                <input id="testCmdInput" class="cmd-input" type="text" placeholder="Gửi thử câu lệnh văn bản hoặc bấm nút bên cạnh để nói trực tiếp vào mic đèn...">
+                <button type="button" id="pttBtn" class="btn" onclick="startPttListen()" style="background: rgba(56, 189, 248, 0.22); border-color: #38bdf8; color: #e0f2fe;">Bấm Để Nói (Mic Đèn)</button>
                 <button type="submit" class="btn" style="background: rgba(52, 211, 153, 0.2); border-color: #34d399; color: #d1fae5;">Gửi thử</button>
             </form>
             <ul class="hist-list" id="voiceHistList"></ul>
@@ -1295,6 +1820,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             try { await fetch('/api/chime', { method: 'POST' }); } catch (e) {}
         }
 
+        function startPttListen() {
+            const btn = document.getElementById('pttBtn');
+            btn.disabled = true;
+            btn.innerText = 'Đang thu từ Mic Đèn...';
+            btn.style.background = 'rgba(244, 63, 94, 0.35)';
+            btn.style.borderColor = '#fb7185';
+            fetch('/api/ptt_listen', { method: 'POST' })
+                .finally(() => {
+                    setTimeout(() => {
+                        btn.disabled = false;
+                        btn.innerText = 'Bấm Để Nói (Mic Đèn)';
+                        btn.style.background = 'rgba(56, 189, 248, 0.22)';
+                        btn.style.borderColor = '#38bdf8';
+                    }, 4600);
+                });
+        }
+
         async function sendTestVoiceCmd(ev) {
             ev.preventDefault();
             const inp = document.getElementById('testCmdInput');
@@ -1334,6 +1876,15 @@ class LocalHubRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(DASHBOARD_HTML.encode("utf-8"))
+
+        elif url.path == "/api/tts_pcm":
+            pcm_data = g_latest_tts_pcm
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(pcm_data)))
+            self.end_headers()
+            if pcm_data:
+                self.wfile.write(pcm_data)
 
         elif url.path == "/api/status":
             with g_lock:
@@ -1379,6 +1930,23 @@ class LocalHubRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"status":"chime_triggered"}')
 
+        elif url.path == "/api/ptt_listen":
+            global g_ptt_listen_until
+            g_ptt_listen_until = time.time() + 4.5
+            if self.lan_mgr:
+                record_and_broadcast_voice_event(
+                    self.lan_mgr,
+                    cmd="(Đang lắng nghe...)",
+                    reply="Mời bạn nói lệnh trực tiếp vào micro INMP441 trên đèn (không cần từ khóa Đèn ơi).",
+                    action="Bấm để nói — Đang thu 4.5s từ Mic Đèn",
+                    event_type="wake",
+                    speak=False,
+                )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"ptt_listening","seconds":4.5}')
+
         elif url.path == "/api/test_voice_cmd":
             try:
                 data = json.loads(body)
@@ -1408,8 +1976,9 @@ def main():
     print("*" * 72)
 
     local_ip = get_local_lan_ip()
+    gemini_ready = bool(load_local_env_var("GEMINI_API_KEY"))
     print(f"[SERVER] Local PC IP: {local_ip}")
-    print(f"[SERVER] STT={HAS_SR} | TTS(Edge={HAS_EDGE_TTS}, Google=True) | AudioDecode={HAS_MINIAUDIO} | NumPy={HAS_NUMPY}")
+    print(f"[SERVER] STT(N-Best)={HAS_SR} | AI_Gemini={'READY' if gemini_ready else 'Optional(.env)'} | TTS(Edge={HAS_EDGE_TTS}, Google=True) | AudioDecode={HAS_MINIAUDIO}")
 
     lan_mgr = LanDiscoveryManager()
     LocalHubRequestHandler.lan_mgr = lan_mgr

@@ -303,6 +303,78 @@ class TestPcServerInmp441Pipeline(unittest.TestCase):
         res_pct = self.app.interpret_vietnamese_command("chỉnh độ sáng 65%", tel)
         self.assertEqual(res_pct["lamp_cmd"], (1, 65, 4000, 5))
 
+    def test_vietnamese_homophones_nbest_negation_and_context(self):
+        tel = {
+            "lamp_power": 1,
+            "brightness": 80,
+            "cct": 5000,
+            "mode": 0,
+            "temperature": 29.0,
+            "humidity": 58.0,
+            "lux": 18.0,
+            "distance_cm": 40.0,
+            "session_sec": 1800,
+            "battery_soc": 90,
+            "is_dc": True,
+            "is_charging": False,
+        }
+
+        # 1. Homophone wake words & commands
+        has_w, ww, rem = self.app.check_wake_word("đè nơi bậc đèn lên tám mươi phần trăm")
+        self.assertTrue(has_w)
+        self.assertEqual(ww, "đèn ơi")
+        self.assertIn("bật đèn", rem)
+        self.assertIn("80 phần trăm", rem)
+
+        has_w2, _, rem2 = self.app.check_wake_word("hây sai tắc đèn đi")
+        self.assertTrue(has_w2)
+        res_off = self.app.interpret_vietnamese_command(rem2, tel, allow_llm=False)
+        self.assertEqual(res_off["lamp_cmd"][0], 0)
+
+        # 2. N-Best candidate ranking picks smart-lamp domain transcript over higher-ranked generic phrase
+        nbest = {
+            "alternative": [
+                {"transcript": "tắc đường đi", "confidence": 0.85},
+                {"transcript": "tắt đèn đi", "confidence": 0.72},
+            ]
+        }
+        self.assertEqual(self.app.select_best_vietnamese_transcript(nbest), "tắt đèn đi")
+
+        # 3. Negation guard prevents "đừng tắt đèn" from turning lamp OFF
+        res_neg = self.app.interpret_vietnamese_command("đừng tắt đèn nhé", tel, allow_llm=False)
+        self.assertIsNone(res_neg["lamp_cmd"])
+        self.assertEqual(res_neg["intent_tag"], "negation")
+
+        # 4. Situational eye-comfort context ("chói mắt quá", "tối quá", "mỏi mắt")
+        res_glare = self.app.interpret_vietnamese_command("chối mắt quá", tel, allow_llm=False)
+        self.assertIsNotNone(res_glare["lamp_cmd"])
+        self.assertLess(res_glare["lamp_cmd"][1], 80)
+        self.assertLessEqual(res_glare["lamp_cmd"][2], 3500)
+
+        res_dark = self.app.interpret_vietnamese_command("tôi quá không thấy chữ", tel, allow_llm=False)
+        self.assertEqual(res_dark["lamp_cmd"][0], 1)
+        self.assertGreaterEqual(res_dark["lamp_cmd"][1], 75)
+
+        # 5. Multi-intent compound command ("bật đèn 60% màu dàng ấm")
+        res_comp = self.app.interpret_vietnamese_command("bậc đèn 60% màu dàng ấm", tel, allow_llm=False)
+        self.assertEqual(res_comp["lamp_cmd"], (1, 60, 2700, 5))
+
+        # 6. Undo previous state & follow-up continuation context
+        res_undo = self.app.interpret_vietnamese_command(
+            "quay lại chế độ cũ", tel, context={"prev_lamp_cmd": (1, 40, 4000, 2)}, allow_llm=False
+        )
+        self.assertEqual(res_undo["lamp_cmd"], (1, 40, 4000, 2))
+
+        res_more = self.app.interpret_vietnamese_command(
+            "thêm chút nữa", tel, context={"last_intent": "dimmer"}, allow_llm=False
+        )
+        self.assertEqual(res_more["lamp_cmd"][1], 65)
+
+        # 7. AI JSON validator safely clamps & rejects malformed commands
+        self.assertEqual(self.app._validate_ai_lamp_cmd([1, 150, 2000, 9]), (1, 100, 2700, 5))
+        self.assertEqual(self.app._validate_ai_lamp_cmd([0, 80, 4000, 1]), (0, 0, 4000, 1))
+        self.assertIsNone(self.app._validate_ai_lamp_cmd("bad"))
+
 
 if __name__ == "__main__":
     unittest.main()

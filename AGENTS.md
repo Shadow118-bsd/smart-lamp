@@ -144,3 +144,21 @@
      * **INA219 (`0x40..0x4F`):** valid voltage/current/percent (or clean USB-C fallback).
      * **OLED SSD1306 (`0x3C`):** `ONLINE` + 3 live `[CAPTURE_OLED]` frames with `5%..45%` lit pixels and active Page 7 progress bar.
    * *Note:* Speaker and Microphone acoustic testing are performed manually by the user; automated verification only inspects their driver online flags.
+
+---
+
+## 🔒 INMP441 MICROPHONE HARDWARE & FIRMWARE PROTECTION RULES
+
+> **CRITICAL INSTRUCTION FOR ALL AI ASSISTANTS / DEVELOPERS:**
+> Preserve these firmware and hardware safeguards to prevent MEMS/ADC core damage on the INMP441 microphone (`WS=GPIO 4`, `SCK=GPIO 5`, `SD=GPIO 6`, `L/R=GND`):
+
+### 1. Firmware Protection Invariants (`src/audio/audio_subsystem.h`)
+* **Strict Input Lock on `SD` (`GPIO 6`):** Always configure `PIN_MIC_SD` as `GPIO_MODE_INPUT` with `GPIO_PULLDOWN_ONLY` before attaching I2S (`i2s_set_pin`). Never drive `GPIO 6` as `OUTPUT` or leave it with `GPIO_PULLUP_ONLY`.
+* **Low-Ringing Clock Drive (`SCK` / `WS`):** Keep `PIN_MIC_SCK` (`GPIO 5`) and `PIN_MIC_WS` (`GPIO 4`) at `GPIO_DRIVE_CAP_0` (~5 mA) to minimize breadboard wire overshoot/ringing on the INMP441 CMOS input diodes.
+
+### 2. Hardware & Wiring Safeguards (Must Remind User Before Any Wiring Change)
+* **Strict `3.3V` Supply Only (Absolute Max `3.6V`):** Connect `VDD` exclusively to the `3V3` rail (shared with OLED). Never touch `5V` or `VIN`.
+* **No Hot-Plugging:** Always disconnect USB/power before plugging or unplugging any INMP441 wire (prevents reverse-current ESD latch-up).
+* **Decoupling Capacitor:** Recommended `100nF` (`104`) ceramic capacitor directly across INMP441 `VDD`–`GND` to absorb 3.3V rail spikes from MAX98357A speaker or Wi-Fi TX bursts.
+* **Optional Series Protection Resistors:** `100Ω–220Ω` in series on `SCK`, `WS`, `SD` to limit fault current on breadboard slips and damp ringing.
+* **Acoustic Port Care:** Never blow forcefully directly into the MEMS port and keep solder flux/liquids away from the microphone hole.
