@@ -428,6 +428,30 @@ class TestPcServerInmp441Pipeline(unittest.TestCase):
         self.assertIsNone(parsed_ign["lamp_cmd"])
         self.assertEqual(parsed_ign["reply"], "")
 
+    def test_long_multi_clause_and_self_correction_prefers_final_intent(self):
+        tel = {"lamp_power": 1, "brightness": 50, "cct": 4000, "mode": 0, "lux": 30.0, "session_sec": 300}
+
+        # 1. Self-correction ("mở đèn à thôi tắt đèn đi" -> OFF)
+        res_corr = self.app.interpret_vietnamese_command("mở đèn à thôi tắt đèn đi", tel, allow_llm=False)
+        self.assertEqual(res_corr["lamp_cmd"][0], 0)
+        self.assertIn("Chốt ý cuối", res_corr["action"])
+
+        # 2. Long conflicting sentence WITH commas -> resolves to final clause ("phòng tôi hơi tối")
+        long_commas = (
+            "mở đèn, tắt đèn, chuyển sang chế độ học tập, chuyển sang chế độ đọc sách, "
+            "tôi sắp đi ngủ, tăng sáng thêm 5%, giảm độ sáng, tôi thấy chói mắt, "
+            "tăng độ sáng lên 70%, tắt đèn, mở đèn, phòng tôi hơi tối"
+        )
+        res_long = self.app.interpret_vietnamese_command(long_commas, tel, allow_llm=False)
+        self.assertEqual(res_long["lamp_cmd"][0], 1)
+        self.assertGreaterEqual(res_long["lamp_cmd"][1], 75)
+
+        # 3. Same long conflicting sentence WITHOUT commas (Google STT run-on output)
+        long_runon = long_commas.replace(",", "")
+        res_runon = self.app.interpret_vietnamese_command(long_runon, tel, allow_llm=False)
+        self.assertEqual(res_runon["lamp_cmd"][0], 1)
+        self.assertGreaterEqual(res_runon["lamp_cmd"][1], 75)
+
 
 if __name__ == "__main__":
     unittest.main()

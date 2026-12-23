@@ -256,10 +256,20 @@ def disambiguate_vietnamese_homophones(raw_text: str) -> str:
         return ""
 
     # 1. Wake-word phonetic disambiguation
-    text = re.sub(r"\b(đè\s+nơi|đen\s+ơi|đền\s+ơi|dèn\s+ơi|đèn\s+ới|đèn\s+ời|đèn\s+ơ|để\s+gói|để\s+nói|đem\s+ơi|đêm\s+ơi|tên\s+ơi|tiền\s+ơi|đầy\s+hơi)\b", "đèn ơi", text)
-    # Context-aware wake-word fix when Google STT mishears "đèn ơi" before an explicit lamp/sensor verb
     text = re.sub(
-        r"^(?:nàng|bình|bé|bên|lên|tiền|đến|đề|gà|bạn)\s+(?:ơi|ới|ời)\s+(?=(?:bật|mở|tắt|tăng|giảm|chỉnh|đặt|đổi|chuyển|kiểm\s+tra|đọc|xem|hỏi|cho|nhiệt|độ|ánh|khoảng|pin|chế\s+độ))",
+        r"\b(đè\s+nơi|đen\s+ơi|đền\s+ơi|dèn\s+ơi|đèn\s+ới|đèn\s+ời|đèn\s+ơ|để\s+gói|để\s+nói|đem\s+ơi|đêm\s+ơi|tên\s+ơi|tiền\s+ơi|đầy\s+hơi|đàn\s+ơi|đàng\s+ơi|đan\s+ơi)\b",
+        "đèn ơi",
+        text,
+    )
+    # Standalone wake-word phonetic fix (e.g. user says just "Đèn ơi" and Google STT returns "nàng ơi" / "bình ơi" / "bé ơi")
+    text = re.sub(
+        r"^(?:nàng|bình|bé|bên|lên|đến|đề|dè|gà|đang)\s+(?:ơi|ới|ời)$",
+        "đèn ơi",
+        text,
+    )
+    # Context-aware wake-word fix when Google STT mishears "đèn ơi" before a lamp/context/sensor clause
+    text = re.sub(
+        r"^(?:nàng|bình|bé|bên|lên|tiền|đến|đề|dè|gà|bạn|đang)\s+(?:ơi|ới|ời)[,\s]+(?=(?:bật|mở|tắt|tăng|giảm|chỉnh|đặt|đổi|chuyển|kiểm\s+tra|đọc|xem|hỏi|cho|nhiệt|độ|ánh|khoảng|pin|chế\s+độ|tối|sáng|chói|mỏi|đau|mệt|ngủ|học|màu|tôi|anh|em|mình|phòng|đèn|quay|thêm|bớt|đừng|không|cắt|bắt))",
         "đèn ơi ",
         text,
     )
@@ -702,10 +712,53 @@ def _has_negation_for(cmd: str, verb_pattern: str) -> bool:
     return re.search(neg_pat, cmd) is not None
 
 
-def interpret_vietnamese_command(command_text: str, telemetry: dict, context: dict = None, allow_llm: bool = True):
+def _split_multi_clauses(cmd: str):
+    """Split self-correcting or multi-command Vietnamese utterances into ordered clauses."""
+    # 1. Split on punctuation and explicit Vietnamese self-correction / sequential connectors
+    sep_pat = (
+        r"[,;]+|"
+        r"\b(?:à\s+thôi|mà\s+thôi|thôi\s+đổi\s+lại|thôi|nhầm|khoan\s+đã|hay\s+là|nhưng\s+mà|nhưng|ý\s+là|đổi\s+lại|sau\s+đó|xong\s+rồi)\b"
+    )
+    raw_parts = [p.strip() for p in re.split(sep_pat, cmd) if p and p.strip()]
+
+    # 2. If Google STT omitted commas in a long run-on chain, also split before repeated command starters
+    if len(raw_parts) <= 1 and len(cmd.split()) >= 7:
+        starter_pat = (
+            r"(?=\b(?:bật\s+đèn|mở\s+đèn|tắt\s+đèn|chuyển\s+sang|tăng\s+độ\s+sáng|giảm\s+độ\s+sáng|"
+            r"tăng\s+sáng|giảm\s+sáng|tôi\s+thấy|phòng\s+tôi|tôi\s+sắp|chuẩn\s+bị\s+đi\s+ngủ)\b)"
+        )
+        runon = [p.strip() for p in re.split(starter_pat, cmd) if p and p.strip()]
+        if len(runon) >= 2:
+            raw_parts = runon
+
+    return raw_parts
+
+
+def _needs_multi_clause_resolution(cmd: str) -> bool:
+    """Detect self-correction connectors or conflicting/chained intents inside one utterance."""
+    if re.search(r"\b(?:à\s+thôi|mà\s+thôi|thôi\s+đổi\s+lại|nhầm|khoan\s+đã|hay\s+là|nhưng\s+mà|ý\s+là|đổi\s+lại|sau\s+đó|xong\s+rồi)\b", cmd):
+        return True
+    has_on = re.search(r"\b(?:bật|mở)\s+đèn\b", cmd) is not None
+    has_off = re.search(r"\btắt\s+đèn\b", cmd) is not None
+    has_up = re.search(r"\b(?:tăng\s+sáng|tăng\s+độ\s+sáng|sáng\s+hơn|tối\s+quá|hơi\s+tối)\b", cmd) is not None
+    has_down = re.search(r"\b(?:giảm\s+sáng|giảm\s+độ\s+sáng|tối\s+hơn|chói\s+mắt|chói\s+quá)\b", cmd) is not None
+    if (has_on and has_off) or (has_up and has_down):
+        return True
+    if "," in cmd and len([p for p in cmd.split(",") if p.strip()]) >= 3:
+        return True
+    return False
+
+
+def interpret_vietnamese_command(
+    command_text: str,
+    telemetry: dict,
+    context: dict = None,
+    allow_llm: bool = True,
+    _is_subclause: bool = False,
+):
     """
     Hybrid 2-Tier Vietnamese Smart-Lamp Command & Context Interpreter:
-      Layer 0: Homophone disambiguation & spoken-number normalization
+      Layer 0: Homophone disambiguation, spoken-number normalization & multi-clause/self-correction resolver
       Layer 1: Fast Path (~1ms) with Negation Guard, Undo Memory, Situational Eye-Care,
                Follow-up Context, Multi-Intent Compound Control & Live Sensor Queries
       Layer 2: Structured AI LLM (Gemini API / Local Ollama) with full sensor & dialogue context
@@ -713,6 +766,25 @@ def interpret_vietnamese_command(command_text: str, telemetry: dict, context: di
     """
     cmd = disambiguate_vietnamese_homophones(command_text)
     ctx = context or {}
+
+    # 0. Multi-Clause / Self-Correction / Conflicting-Intent Resolver
+    #    Handles "mở đèn, à thôi tắt đèn" or long chained sentences by preferring AI Gemini (if configured)
+    #    or resolving the final valid clause from right to left.
+    if not _is_subclause and _needs_multi_clause_resolution(cmd):
+        if allow_llm and load_local_env_var("GEMINI_API_KEY"):
+            ai_res = call_ai_llm_with_context(command_text, telemetry, ctx.get("dialogue_history"))
+            if ai_res:
+                return ai_res
+        clauses = _split_multi_clauses(cmd)
+        if len(clauses) >= 2:
+            for clause in reversed(clauses):
+                sub = interpret_vietnamese_command(
+                    clause, telemetry, context=ctx, allow_llm=False, _is_subclause=True
+                )
+                if not sub.get("ignore") and sub.get("intent_tag") not in ("unknown", "local_ignore"):
+                    sub["action"] = f"Chốt ý cuối: {sub['action']}"[:80]
+                    return sub
+
     curr_pwr = 1 if (telemetry.get("lamp_power", telemetry.get("brightness", 0) > 0)) else 0
     curr_br = int(telemetry.get("brightness", 80) or 0)
     curr_cct = int(telemetry.get("cct", 4000) or 4000)
@@ -1514,7 +1586,7 @@ def udp_audio_receiver(lan_mgr):
 
             dur = now - speech_start_ts
             if ptt_session_active:
-                done_ptt = (ptt_heard_voice and silence_pkts >= 20 and dur >= 0.8) or (now >= g_ptt_listen_until) or (dur >= 5.0)
+                done_ptt = (ptt_heard_voice and silence_pkts >= 20 and dur >= 0.8) or (now >= g_ptt_listen_until) or (dur >= 8.5)
                 if done_ptt:
                     payload = bytes(speech_buf)
                     speech_buf.clear()
@@ -1524,7 +1596,7 @@ def udp_audio_receiver(lan_mgr):
                     silence_pkts = 0
                     g_ptt_listen_until = 0.0
                     _dispatch_utterance(payload, True)
-            elif (silence_pkts >= 24 and dur >= 0.55) or (dur >= 5.5):
+            elif (silence_pkts >= 24 and dur >= 0.55) or (dur >= 10.0):
                 payload = bytes(speech_buf)
                 speech_buf.clear()
                 is_speaking = False

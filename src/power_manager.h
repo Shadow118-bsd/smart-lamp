@@ -398,6 +398,15 @@ private:
             // ĐÓNG BĂNG DUNG LƯỢNG PIN: Không cộng mAh ảo và không trừ mAh xả pin!
         } else {
             // --- 🔋 ĐANG CHẠY BẰNG PIN (BATTERY / DISCHARGING) ---
+            // Nếu mạch sạc vừa ngắt khi pin đầy (từ chế độ sạc chuyển sang >=4.55V), hoặc NVS bị kẹt 0-2%
+            // trong khi điện áp boost thực tế đang khỏe (>=4.55V), tự đồng bộ lại 100% để thoát báo ảo !LOW.
+            if ((m_state.source == POWER_SRC_MAINS || m_rem_mah <= 0.02f * BATTERY_NOMINAL_MAH) &&
+                m_state.bus_voltage_v >= 4.55f && current_mag < 260.0f) {
+                m_rem_mah = BATTERY_NOMINAL_MAH;
+                m_used_mah = 0.0f;
+                m_discharge_sec = 0.0f;
+                saveStateToNVS(true);
+            }
             m_charging_start_ms = 0;
             m_state.source = POWER_SRC_BATTERY;
             m_state.is_charging = false;
@@ -449,9 +458,8 @@ private:
             m_state.is_critical = (m_state.battery_percent <= SOC_CRITICAL_CUTOFF);
 
             // BẢO VỆ DỮ LIỆU KHẨN CẤP TRƯỚC KHI SẬP NGUỒN:
-            // Khi áp sụt xuống <= 4.60V (ngưỡng sắp ngắt của mạch boost) hoặc pin <= 2%,
-            // lưu đè ngay lập tức vào Flash NVS để chốt sổ chính xác thời gian và mAh cuối cùng!
-            if (m_state.bus_voltage_v <= 4.60f || m_state.is_critical) {
+            // Chỉ lưu đè NVS khẩn cấp khi áp sụt sâu <= 4.25V hoặc pin <= 2% (tránh ghi Flash liên tục ở mức áp bình thường!)
+            if (m_state.bus_voltage_v <= 4.25f || m_state.is_critical) {
                 static unsigned long s_last_crit_save_ms = 0;
                 if (now - s_last_crit_save_ms >= 5000) {
                     s_last_crit_save_ms = now;

@@ -248,7 +248,7 @@ public:
             Serial.printf("[LIGHTING] POWER OFF (Saved Brightness: %d%%)\n", m_saved_brightness);
         } else {
             // Lamp is currently OFF -> TURN ON
-            m_brightness = (m_saved_brightness >= 40) ? m_saved_brightness : 80;
+            m_brightness = (m_saved_brightness > 0) ? m_saved_brightness : 80;
             applyPwm();
 
             m_is_quick_adjust = false;

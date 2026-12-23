@@ -43,3 +43,19 @@ Tài liệu này tổng hợp toàn bộ các bản sửa lỗi, tối ưu phầ
   * Đo thực nghiệm trên tải nền thật của toàn mạch (`~155mA` khi tắt LED): nâng ngưỡng dòng nền từ `30mA` lên `260mA`, đặt ngưỡng áp sạc mạch nhỏ `V_THRESH_MODULE_CHARGE = 4.48V` (nằm giữa dải sạc `4.35–4.39V` và dải chạy pin `4.56–4.61V`), và hạ ngưỡng neo pin yếu xuống `4.30V`.
 * **Kiểm thử tự động (`tests/test_alexa_single_mic_voice.py`):**
   * Bổ sung `test_context_repair_situational_life_and_nonsense_filter` — toàn bộ `149/149` test cases đạt `100% PASS`.
+
+---
+
+## 4. Tối ưu độ bền Pin/Flash, Câu dài & Nhận diện Wakeword (Commit mới nhất)
+* **Tối ưu bảo vệ pin & độ bền bộ nhớ Flash (`src/power_manager.h`, `src/main.cpp`):**
+  * Tự đồng bộ lại `100%` và xóa báo ảo `!LOW` khi mạch sạc vừa ngắt đầy (hoặc NVS kẹt `<= 2%`) mà điện áp thực tế khỏe `>= 4.55V`.
+  * Hạ ngưỡng lưu NVS khẩn cấp từ `<= 4.60V` xuống `<= 4.25V || is_critical` để tránh ghi Flash liên tục mỗi 5 giây khi chạy pin bình thường.
+  * Đưa khối giới hạn sáng khi pin yếu (`capBrightness(0/20)`) xuống **sau** `offline_reflex.update()` trong `src/main.cpp` để ngăn tự bật đèn đè lên ngưỡng bảo vệ pin.
+* **Khôi phục đúng độ sáng trước khi tắt (`src/lighting_manager.h`):**
+  * Sửa điều kiện `m_saved_brightness > 0` (thay vì `>= 40`) để các mức sáng thấp như Ban Đêm `10%` hoặc Thư Giãn `35%` được giữ nguyên khi bật lại đèn.
+* **Hỗ trợ câu dài, tự sửa ý & chuẩn hóa wakeword (`server/app.py`):**
+  * Nâng trần thu âm tối đa lên `10.0s` (PTT `8.5s`), giữ tự chốt sớm sau `~0.76s` im lặng.
+  * Thêm `_split_multi_clauses()` và `_needs_multi_clause_resolution()` xử lý câu nhiều vế mâu thuẫn hoặc tự sửa ý (ưu tiên ý chốt cuối cùng hoặc chuyển AI Gemini nếu có key).
+  * Mở rộng chuẩn hóa wakeword đứng độc lập và theo ngữ cảnh (`nàng ơi`, `bình ơi`, `bé ơi`, `đàn ơi`...) → `đèn ơi`.
+* **Kiểm thử tự động (`tests/test_alexa_single_mic_voice.py`):**
+  * Bổ sung `test_long_multi_clause_and_self_correction_prefers_final_intent` — đạt **`150/150` test PASS (100%)**.

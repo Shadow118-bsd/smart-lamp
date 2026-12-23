@@ -342,16 +342,16 @@ void loop() {
     }
     s_prev_qr_active = lighting.isQrScreenActive();
 
-    // ⚡ Update Power Management, INA219 Sampling & UVLO Protection (Module 3)
+    // ⚡ Update Power Management, INA219 Sampling & Edge-First Offline Reflex
     power.update();
+    offline_reflex.update(lighting.isQrScreenActive() || is_wifi_reconnecting());
+
+    // 🔒 Apply UVLO Protection AFTER offline_reflex so auto-on cannot bypass low-battery cap!
     if (power.getPowerSource() == POWER_SRC_BATTERY && power.isCritical()) {
         lighting.capBrightness(0);
     } else if (power.getPowerSource() == POWER_SRC_BATTERY && power.isLowBattery()) {
         lighting.capBrightness(20);
     }
-
-    // 🧠 Update Edge-First Offline Reflex Logic (Feature 2 + Offline Wi-Fi 2x Voice Alert)
-    offline_reflex.update(lighting.isQrScreenActive() || is_wifi_reconnecting());
 
     // Ensure UDP sockets are cleanly bound once Wi-Fi is connected AND valid IP is assigned by DHCP
     if (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
