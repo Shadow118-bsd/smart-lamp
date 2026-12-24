@@ -454,3 +454,42 @@ Trong quá trình đưa phân hệ quản lý nguồn pin vào lắp ráp và ch
 - **Kiểm tra luồng Telemetry cổng `COM4`:** Đã xác minh gói tin thực tế gửi lên: `"power_source": "DIRECT_DC"`, `"is_charging": false`, dòng tiêu thụ $\approx 7\text{mA}$, điện tích đóng băng hoàn hảo.
 - **Thử nghiệm thực tế của người dùng:** Người dùng đã test thực tế thao tác nhấn giữ 3 giây: Màn hình hiện đúng Toast *"DA DONG BO PIN! T_xa: 00h 00m 00s, Chuan: 5300 mAh"*, chuông bíp bíp thành công.
 - **Trạng thái Git:** Toàn bộ công việc đã được đóng gói hoàn tất và lưu trữ an toàn tại commit `7960efc` trên branch `Huy` (*"Đã tìm được dung lượng thực tế của pin + fix xong nhận diện sạc/không sạc + đồng bộ pin với đèn (cần test trong tương lai)"*), tuân thủ nghiêm ngặt quy tắc Không Git Push.
+
+---
+
+## 9. Cập nhật ngày 25/12/2026: Xử Lý Dứt Điểm TC-02 (Timer Polling 2 kHz) & Nghiệm Thu Tích Hợp Với Nhánh Khôi
+
+### 9.1. Nguyên nhân gốc & bản sửa lỗi hụt nấc Rotary Encoder (TC-02)
+- **Nguyên nhân gốc (khoanh vùng từ log phần cứng `B.log`):** Tiếp điểm KY-040 phát sinh rung micro giây rất dày (24–97 ngắt/nấc; 21%–76% là `same_pin_isr`). Cơ chế ngắt cạnh `attachInterrupt(PIN_ROTARY_CLK/DT, ..., CHANGE)` bị trôi cạnh lên cuối `0 → 1` khi rung 2 µs, tạo bước nhảy giả 2 bit `01 → 10` khiến `ROTARY_TABLE[5][2]` reset FSM và làm mất bước `-1`.
+- **Giải pháp trong [`src/lighting_manager.h`](file:///c:/Users/tiger/Documents/smart-lamp/src/lighting_manager.h) (commit cục bộ `a278cc2` trên nhánh `Huy`, `+36/-9` dòng):**
+  - Gỡ bỏ `attachInterrupt(..., CHANGE)`, thay bằng **Hardware Timer 0** (`ROTARY_TIMER_NUM = 0`, `ROTARY_POLL_US = 500` → lấy mẫu tuần hoàn `2 kHz`, `timerAttachInterrupt(..., isr_rotary_sample, false)`).
+  - Đọc đồng thời CLK/DT bằng 1 lần `REG_READ(GPIO_IN_REG)` để loại trừ tách pha, giữ nguyên bảng Ben Buxton Full-Step `ROTARY_TABLE`.
+  - Dùng `portMUX_TYPE` (`portENTER_CRITICAL_ISR` / `portENTER_CRITICAL`) bảo vệ `s_rotary_delta` an toàn đa nhân thay cho `noInterrupts()`.
+  - Không đặt `IRAM_ATTR` / `ARDUINO_ISR_ATTR` trên `isr_rotary_sample()` để tránh lỗi linker Xtensa `l32r`.
+- **Kết quả kiểm thử trên nhánh `Huy` (`a278cc2`):** Replay 9 nấc thật × 20 pha lệch đạt `180/180`; thực tế trên đèn đạt **20/20 PASS** (10 trái + 10 phải, không hụt nấc).
+
+### 9.2. Ghép thử tích hợp với `origin/Khôi` (`test-merge-khoi`, commit `e50e397`)
+- Tạo nhánh nháp `test-merge-khoi` tách từ `Huy` (`a278cc2`) để tích hợp `origin/Khôi` (`5fde7fa`) mà không làm bẩn nhánh `Huy` gốc.
+- **Giải quyết conflict & quyết định đã chốt:**
+  - `src/lighting_manager.h`: Lấy nền `origin/Khôi` (**`PWM_FREQ = 20000 Hz`**, **`PWM_MIN_DUTY = 80`**, Double-Click 380 ms mở QR Wi-Fi, `ToastType`, chuông `0.08f`) + ghép lại nguyên bản sửa **Timer Polling `500 µs` (2 kHz) + `REG_READ(GPIO_IN_REG)` + `portMUX_TYPE`** của Huy.
+  - `src/power_manager.h`: Lấy bản `origin/Khôi` (hiệu chuẩn theo tải nền thật ~155 mA: `V_THRESH_MODULE_CHARGE = 4.48f`, `current_mag < 260mA`, neo đáy `4.10 / 4.30 / 4.45V`, ghi NVS khẩn cấp `<= 4.25V` chống mòn Flash).
+  - `src/main.cpp` & `src/sensors_manager.h`: Lấy bản `origin/Khôi` (UVLO đặt sau `offline_reflex.update()`, cảm biến Module 2 ngoài phạm vi Huy).
+
+### 9.3. Kết quả kiểm chứng tự động, nạp firmware & nghiệm thu phần cứng (`COM4`)
+- **Kiểm thử tự động:** `tests/run_all_tests.py` đạt **151/151 PASSED (100.0%)**; `test_*module3.py` đạt **8/8 OK**; `py_compile scratch/udp_receiver.py` đạt exit code `0`.
+- **Biên dịch PlatformIO (`.pio/build-merge-test`):** **`SUCCESS`** (`220,64s`) — **RAM `32,8%`** (`107.444/327.680 B`), **Flash `58,1%`** (`1.218.385/2.097.152 B`). BIN `1.218.752 B` (SHA-256 `A8ED0822CF3B5C7DCDE68EC3E5FB66AAD1CBBEABC163C8649056066AA7913E7D`).
+- **Nạp & Gate 3 (`COM4`, MAC `28:84:85:6d:b9:fc`):** Sau khi vào Download Mode phần cứng (3 lượt thử trước bị ngắt/lệch MD5 ở `80m`/`460800`), nạp nén `-z` (`115200` baud, `dio`, `40m`, `4MB`) thành công trong `6,6s`, `verify_flash` độc lập khớp **`verify OK (digest matched)`**. Boot log 10s (`boot.log`) sạch `0` lỗi; `tests/verify_hardware_post_flash.py --port COM4` đạt **6/6 PASS** (`VL53L0X` 4.2 cm, `BME280` 30.9°C/66.3%/1010.9 hPa, `PIR` OK, `INA219` 4.95V/100%, `OLED` 3/3 frame sạch `18.2–18.5%`, `bar=96px`, `speaker`/`mic` `ONLINE`).
+
+| Mã test | Kịch bản kiểm thử trên `test-merge-khoi` (`e50e397`) | Kết quả thực tế | Đánh giá |
+| :---: | :--- | :--- | :---: |
+| **TC-01** | Bật/tắt & khôi phục độ sáng | 10/10 trên Khôi; bật/tắt khôi phục chuẩn `70%` và `35% / 3000K` | **PASS** |
+| **TC-02** | Núm xoay + Double-Click QR | Xoay trái 5 + phải 5 không hụt nấc nào; nhấn đôi mở QR đứng yên, xoay không chỉnh nhầm, bấm 1 lần thoát | **PASS** |
+| **TC-03** | Menu cài đặt (giữ 1s, 3 mục) | Chỉnh Độ sáng (±5%), Nhiệt màu (±200K), chọn `Thu Gian` (`35% / 3000K`), giữ 1s lưu & thoát | **PASS** |
+| **TC-04** | Lưu & khôi phục NVS | Rút nguồn cắm lại: boot `0%`, header `3000K`, bấm 1 lần bật đúng `35% / 3000K` | **PASS** |
+| **TC-05** | Phối màu CCT 2700K–6500K | `2700K` vàng ấm, `~4500K` trung tính, `6500K` trắng lạnh | **PASS** |
+| **TC-06** | PWM 20 kHz & độ sáng thấp | `0%` tắt hẳn; `5%` (`PWM_MIN_DUTY = 80`) sáng ngay, mượt, vừa mắt (chốt giữ `80`) | **PASS** |
+| **TC-07** | 6 chế độ chiếu sáng (Presets) | Đủ 6 chế độ khớp bảng thông số | **PASS** |
+| **TC-08** | Lệnh `[SET_LAMP:...]` & giới hạn biên | **8/8 PASS** tự động qua `COM4` ([tc08.log](.pio/verify-merge-test/tc08.log)), đủ cả clamp dưới/trên & NVS Commit | **PASS** |
+| **TC-09** | Độ ổn định hoạt động liên tục | Người dùng xác nhận hoạt động ổn định | **PASS** |
+
+- **Trạng thái Git hiện tại:** Đã merge cục bộ `test-merge-khoi` (`e50e397`, gồm `origin/Khôi 5fde7fa` + fix Timer Polling `500 µs` từ `a278cc2`) vào nhánh **`Huy`**, đã xóa nhánh nháp `test-merge-khoi` và commit báo cáo cục bộ. **Chưa `git push`.**
