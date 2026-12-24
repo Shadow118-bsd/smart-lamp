@@ -47,12 +47,12 @@ public:
     // 🔒 Cấu hình Cặp Pin 2 Cell Panasonic NCR18650B mắc song song (1S2P)
     static constexpr float BATTERY_NOMINAL_MAH = 5300.0f; // Dung lượng chuẩn thực tế đã nghiệm thu và hiệu chuẩn (5300mAh)
 
-    // Ngưỡng điện áp phân biệt 3 trạng thái thực nghiệm chuẩn xác:
-    // 1. Sạc qua ESP32: V >= 4.90V (hoặc có tín hiệu USB CDC)
-    // 2. Sạc qua Mạch sạc nhỏ: V <= 4.73V (dòng sạc ghì áp xuống 4.61V - 4.69V)
-    // 3. Chạy Pin độc lập: 4.74V <= V <= 4.88V (thực tế 4.76V - 4.87V)
+    // Ngưỡng điện áp phân biệt 3 trạng thái thực nghiệm trên tải thật (~155mA nền):
+    // 1. Cắm USB qua ESP32 (Direct DC): V >= 4.90V (hoặc có tín hiệu USB CDC) -> thực tế 5.06V - 5.11V
+    // 2. Chạy Pin độc lập (Boost):      4.49V <= V < 4.90V                    -> thực tế 4.56V - 4.61V
+    // 3. Sạc qua Mạch sạc nhỏ:          4.00V <= V <= 4.48V (current < 260mA) -> thực tế 4.35V - 4.39V
     static constexpr float V_THRESH_ESP32_CHARGE = 4.90f;
-    static constexpr float V_THRESH_MODULE_CHARGE = 4.73f;
+    static constexpr float V_THRESH_MODULE_CHARGE = 4.48f;
 
     // Tốc độ nạp bù ảo tương đương dòng sạc chuẩn của mạch sạc TP4056/PowerBank (~800mA)
     static constexpr float VIRTUAL_CHARGE_RATE_MA = 800.0f;
@@ -346,10 +346,15 @@ private:
 
         unsigned long now = millis();
 
+        // Lấy độ lớn dòng điện tuyệt đối |I| (chống dòng ngược âm khi chạy nguồn pin)
+        float current_mag = fabsf(m_i_filtered);
+
         // 1. Nhận diện 3 trạng thái nguồn: Sạc thật qua Mạch Sạc Nhỏ vs Cắm nguồn ESP32 vs Chạy Pin
-        // Nhận diện sạc qua Mạch Sạc Nhỏ (điện áp bị ghì sụt xuống 4.00V <= V <= 4.73V)
-        // Bộ lọc debounce 2 mẫu liên tiếp (1 giây) chống gai sụt áp tức thời khi xoay núm LED
-        if (m_state.bus_voltage_v <= V_THRESH_MODULE_CHARGE && m_state.bus_voltage_v >= 4.00f) {
+        // Nhận diện sạc qua Mạch Sạc Nhỏ: Điện áp ghì sụt xuống 4.00V <= V <= 4.73V khi không xả tải LED nặng
+        // Lưu ý: Toàn mạch (ESP32-S3 + Wi-Fi + OLED + cảm biến + mic) tiêu thụ ~140-190mA ngay cả khi tắt LED,
+        // nên ngưỡng phân biệt với xả tải LED nặng là current_mag < 260mA (thay vì 30mA cũ).
+        bool low_v_charge_candidate = (m_state.bus_voltage_v <= V_THRESH_MODULE_CHARGE && m_state.bus_voltage_v >= 4.00f && current_mag < 260.0f);
+        if (low_v_charge_candidate) {
             if (m_low_v_charge_count < 3) m_low_v_charge_count++;
         } else {
             if (m_low_v_charge_count > 0) m_low_v_charge_count--;
@@ -358,9 +363,6 @@ private:
 
         // Cắm nguồn USB qua cổng ESP32 (V >= 4.90V hoặc có tín hiệu USB CDC), KHÔNG phải sạc mạch nhỏ
         bool is_direct_usb = ((m_state.bus_voltage_v >= V_THRESH_ESP32_CHARGE) || HWCDC::isPlugged()) && !is_charging_module;
-
-        // Lấy độ lớn dòng điện tuyệt đối |I| (chống dòng ngược âm khi chạy nguồn pin)
-        float current_mag = fabsf(m_i_filtered);
 
         if (is_charging_module) {
             // --- ⚡ ĐANG SẠC PIN THẬT QUA MẠCH SẠC (REAL CHARGING) ---
@@ -396,6 +398,15 @@ private:
             // ĐÓNG BĂNG DUNG LƯỢNG PIN: Không cộng mAh ảo và không trừ mAh xả pin!
         } else {
             // --- 🔋 ĐANG CHẠY BẰNG PIN (BATTERY / DISCHARGING) ---
+            // Nếu mạch sạc vừa ngắt khi pin đầy (từ chế độ sạc chuyển sang >=4.55V), hoặc NVS bị kẹt 0-2%
+            // trong khi điện áp boost thực tế đang khỏe (>=4.55V), tự đồng bộ lại 100% để thoát báo ảo !LOW.
+            if ((m_state.source == POWER_SRC_MAINS || m_rem_mah <= 0.02f * BATTERY_NOMINAL_MAH) &&
+                m_state.bus_voltage_v >= 4.55f && current_mag < 260.0f) {
+                m_rem_mah = BATTERY_NOMINAL_MAH;
+                m_used_mah = 0.0f;
+                m_discharge_sec = 0.0f;
+                saveStateToNVS(true);
+            }
             m_charging_start_ms = 0;
             m_state.source = POWER_SRC_BATTERY;
             m_state.is_charging = false;
@@ -421,14 +432,15 @@ private:
             }
 
             // THUẬT TOÁN 2: NEO ĐIỆN ÁP ĐÁY CHỐNG BÁO ẢO (VOLTAGE-ANCHOR BOTTOM SYNC)
-            if (m_state.bus_voltage_v <= 4.20f) {
+            // Khớp điện áp thực tế khi chạy pin có tải nền (~155mA: khỏe 4.56-4.61V, yếu <=4.45V, cạn <=4.30V)
+            if (m_state.bus_voltage_v <= 4.10f) {
                 m_rem_mah = 0.0f;
-            } else if (m_state.bus_voltage_v <= 4.60f) {
+            } else if (m_state.bus_voltage_v <= 4.30f) {
                 if (m_rem_mah > 0.05f * BATTERY_NOMINAL_MAH) {
                     m_rem_mah = 0.05f * BATTERY_NOMINAL_MAH;
                 }
-            } else if (m_state.bus_voltage_v <= 4.65f && current_mag >= 20.0f) {
-                // Pin yếu: Khi bật đèn mà áp boost sụt <= 4.65V -> Ghì về tối đa 20% (1 vạch)
+            } else if (m_state.bus_voltage_v <= 4.45f && current_mag >= 260.0f) {
+                // Pin yếu: Khi bật đèn tải nặng mà áp boost sụt <= 4.45V -> Ghì về tối đa 20%
                 if (m_rem_mah > 0.20f * BATTERY_NOMINAL_MAH) {
                     m_rem_mah = 0.20f * BATTERY_NOMINAL_MAH;
                 }
@@ -446,9 +458,8 @@ private:
             m_state.is_critical = (m_state.battery_percent <= SOC_CRITICAL_CUTOFF);
 
             // BẢO VỆ DỮ LIỆU KHẨN CẤP TRƯỚC KHI SẬP NGUỒN:
-            // Khi áp sụt xuống <= 4.60V (ngưỡng sắp ngắt của mạch boost) hoặc pin <= 2%,
-            // lưu đè ngay lập tức vào Flash NVS để chốt sổ chính xác thời gian và mAh cuối cùng!
-            if (m_state.bus_voltage_v <= 4.60f || m_state.is_critical) {
+            // Chỉ lưu đè NVS khẩn cấp khi áp sụt sâu <= 4.25V hoặc pin <= 2% (tránh ghi Flash liên tục ở mức áp bình thường!)
+            if (m_state.bus_voltage_v <= 4.25f || m_state.is_critical) {
                 static unsigned long s_last_crit_save_ms = 0;
                 if (now - s_last_crit_save_ms >= 5000) {
                     s_last_crit_save_ms = now;

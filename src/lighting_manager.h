@@ -54,15 +54,24 @@ public:
     static const uint64_t ROTARY_POLL_US   = 500; // 500 us periodic sampling
 
     // Hardware PWM Timer Configuration (LEDC)
-    static const uint32_t PWM_FREQ     = 5000; // 5kHz Anti-Flicker & Camera safe
+    static const uint32_t PWM_FREQ     = 20000; // 20kHz Ultrasonic (Anti-EMI, Anti-Mic Interference, Camera safe)
     static const uint8_t  PWM_RES      = 10;   // 10-bit resolution (0..1023)
     static const uint32_t PWM_MAX_DUTY = 1023;
-    static const uint32_t PWM_MIN_DUTY = 46;   // Hardware turn-on threshold (PC817 / LR7843 / LED Vf) to eliminate deadzone
+    static const uint32_t PWM_MIN_DUTY = 80;   // Hardware turn-on threshold (PC817 / LR7843 / LED Vf) calibrated to eliminate deadzone (was 46, now 80)
     static const uint8_t  PWM_CH_WARM  = 2;    // LEDC Channel 2
     static const uint8_t  PWM_CH_COOL  = 3;    // LEDC Channel 3
 
     // 6 Ergonomic / Clinical Lighting Presets
     static const int MODE_COUNT = 6;
+
+    enum ToastType {
+        TOAST_NONE = 0,
+        TOAST_QUICK_BRIGHTNESS,
+        TOAST_POWER_ON,
+        TOAST_POWER_OFF,
+        TOAST_SETTINGS_SAVED,
+        TOAST_BATTERY_RESET
+    };
 
     typedef void (*ToneCallback)(float freq_hz, uint32_t duration_ms, float volume);
     typedef void (*ResetCallback)();
@@ -75,24 +84,28 @@ public:
           m_menu_active(false),
           m_menu_cursor(0),
           m_is_quick_adjust(false),
+          m_toast_type(TOAST_NONE),
           m_show_toast_until(0),
           m_oled_need_refresh(true),
           m_tone_cb(nullptr),
           m_reset_cb(nullptr),
-          m_btn_vlong_fired(false),
-          m_toast_is_reset(false),
           m_btn_last_raw(HIGH),
           m_btn_press_start(0),
           m_btn_is_down(false),
           m_btn_long_fired(false),
-          m_btn_last_change(0)
+          m_btn_vlong_fired(false),
+          m_btn_last_change(0),
+          m_qr_active(false),
+          m_qr_started_ms(0),
+          m_pending_single_click(false),
+          m_pending_click_ms(0)
     {
         s_instance = this;
     }
 
     void begin(ToneCallback tone_cb = nullptr, ResetCallback reset_cb = nullptr) {
-        m_reset_cb = reset_cb;
         m_tone_cb = tone_cb;
+        m_reset_cb = reset_cb;
 
         Serial.println(F("[LIGHTING] Initializing Dual-Channel LED PWM & Rotary Encoder..."));
 
@@ -131,7 +144,7 @@ public:
         m_brightness = 0;
         applyPwm();
 
-        Serial.printf("[LIGHTING] ONLINE! WARM=GPIO%d, COOL=GPIO%d (5kHz 10-bit) | NVS Mode=%d, CCT=%dK, SavedBr=%d%%\n",
+        Serial.printf("[LIGHTING] ONLINE! WARM=GPIO%d, COOL=GPIO%d (20kHz 10-bit) | NVS Mode=%d, CCT=%dK, SavedBr=%d%%\n",
                       PIN_LED_WARM, PIN_LED_COOL, m_mode, m_cct, m_saved_brightness);
     }
 
@@ -160,6 +173,7 @@ public:
                 m_btn_is_down = true;
                 m_btn_press_start = now;
                 m_btn_long_fired = false;
+                m_btn_vlong_fired = false;
             } else {
                 // Button Released (Check for Short Click)
                 if (m_btn_is_down && !m_btn_long_fired && !m_btn_vlong_fired) {
@@ -182,6 +196,15 @@ public:
                 onButtonVeryLongPress();
             }
         }
+
+        // 4. Commit delayed Single-Click if no second click arrived within 380ms
+        if (m_pending_single_click && !m_btn_is_down && (now - m_pending_click_ms >= DOUBLE_CLICK_WINDOW_MS)) {
+            m_pending_single_click = false;
+            if (!m_menu_active && !m_qr_active) {
+                togglePower();
+            }
+        }
+        // QR Screen stays persistently displayed until user clicks the rotary button once to return to Home.
     }
 
     // Mathematical Optical Core: Gamma 2.2 Curve & CCT Kelvin Mixing with Deadzone Compensation
@@ -232,6 +255,7 @@ public:
             applyPwm();
 
             m_is_quick_adjust = false;
+            m_toast_type = TOAST_POWER_OFF;
             m_show_toast_until = millis() + 1000;
             m_oled_need_refresh = true;
 
@@ -243,6 +267,7 @@ public:
             applyPwm();
 
             m_is_quick_adjust = false;
+            m_toast_type = TOAST_POWER_ON;
             m_show_toast_until = millis() + 1000;
             m_oled_need_refresh = true;
 
@@ -257,9 +282,11 @@ public:
         if (power == 0) {
             if (m_brightness > 0) m_saved_brightness = m_brightness;
             m_brightness = 0;
+            m_toast_type = TOAST_POWER_OFF;
         } else {
             m_brightness = constrain(brightness, 1, 100);
             m_saved_brightness = m_brightness;
+            m_toast_type = TOAST_POWER_ON;
         }
         m_cct = constrain(cct, 2700, 6500);
         m_mode = constrain(mode, 0, MODE_COUNT - 1);
@@ -268,10 +295,14 @@ public:
 
         if (commitNvs) {
             saveToNvs();
+            m_toast_type = TOAST_SETTINGS_SAVED;
+            m_show_toast_until = millis() + 1200;
+        } else {
+            // Programmatic or automatic sensor reflex: do not obstruct OLED dashboard with toast
+            m_show_toast_until = 0;
         }
 
         m_is_quick_adjust = false;
-        m_show_toast_until = millis() + 1500;
         m_oled_need_refresh = true;
 
         Serial.printf("[LIGHTING] SET STATE: Pwr=%d, Br=%d%%, CCT=%dK, Mode=%d (NVS Commit: %s)\n",
@@ -319,10 +350,20 @@ public:
     int getCct() const { return m_cct; }
     int getMode() const { return m_mode; }
     bool isMenuActive() const { return m_menu_active; }
+    bool isQrScreenActive() const { return m_qr_active; }
+    void setQrScreenActive(bool active) {
+        m_qr_active = active;
+        m_pending_single_click = false;
+        if (active) {
+            m_menu_active = false;
+            m_is_quick_adjust = false;
+            m_qr_started_ms = millis();
+        }
+        m_oled_need_refresh = true;
+    }
     int getMenuCursor() const { return m_menu_cursor; }
     bool isQuickAdjust() const { return m_is_quick_adjust; }
-    bool isToastReset() const { return m_toast_is_reset; }
-    void clearToastReset() { m_toast_is_reset = false; }
+    ToastType getToastType() const { return m_toast_type; }
     unsigned long getShowToastUntil() const { return m_show_toast_until; }
     bool needDisplayRefresh() const { return m_oled_need_refresh; }
     void clearDisplayRefresh() { m_oled_need_refresh = false; }
@@ -350,13 +391,13 @@ private:
     bool m_menu_active;
     int  m_menu_cursor; // 0: Độ sáng, 1: Nhiệt màu, 2: Chế độ
     bool m_is_quick_adjust;
+    ToastType m_toast_type;
     unsigned long m_show_toast_until;
     bool m_oled_need_refresh;
 
     ToneCallback m_tone_cb;
     ResetCallback m_reset_cb;
     bool m_btn_vlong_fired;
-    bool m_toast_is_reset;
     Preferences  m_prefs;
 
     // Button Debounce & Timing
@@ -365,6 +406,14 @@ private:
     bool m_btn_is_down;
     bool m_btn_long_fired;
     unsigned long m_btn_last_change;
+
+    // On-Demand Wi-Fi QR Screen & Double-Click State
+    bool m_qr_active;
+    unsigned long m_qr_started_ms;
+    bool m_pending_single_click;
+    unsigned long m_pending_click_ms;
+    static const unsigned long DOUBLE_CLICK_WINDOW_MS = 380;
+    static const unsigned long QR_AUTO_EXIT_MS = 60000;
 
     // -------------------------------------------------------------
     // Ben Buxton Full-Step FSM Table
@@ -394,15 +443,37 @@ private:
         }
     }
 
-    // Thao tác Single Click: Bật/Tắt nguồn khi ở Home; Đổi Cursor khi ở Menu
+    // Thao tác Click: Ở màn QR = Thoát về Home; Ở Home = Single-Click Bật/Tắt, Double-Click mở QR; Ở Menu = Đổi Cursor
     void onButtonClick() {
+        if (m_qr_active) {
+            // Đang ở màn QR: Nhấn 1 lần -> Quay ngay về màn hình chính
+            m_qr_active = false;
+            m_pending_single_click = false;
+            m_oled_need_refresh = true;
+            if (m_tone_cb) m_tone_cb(900.0f, 30, 0.08f);
+            Serial.println(F("[ROTARY] Single-Click on QR Screen -> Returning to Home."));
+            return;
+        }
+
         if (!m_menu_active) {
-            // Ở màn hình Home: Click = Toggle Bật/Tắt đèn
-            togglePower();
+            // Ở màn hình Home: Kiểm tra Double-Click (2 lần liên tiếp trong 380ms) -> Mở màn QR
+            if (m_pending_single_click) {
+                m_pending_single_click = false;
+                m_qr_active = true;
+                m_qr_started_ms = millis();
+                m_is_quick_adjust = false;
+                m_oled_need_refresh = true;
+                if (m_tone_cb) m_tone_cb(1318.5f, 40, 0.08f);
+                Serial.println(F("[ROTARY] Double-Click -> Opened Wi-Fi QR Screen!"));
+            } else {
+                // Chờ 380ms xem có cú bấm thứ 2 không; nếu không -> togglePower() trong update()
+                m_pending_single_click = true;
+                m_pending_click_ms = millis();
+            }
         } else {
             // Ở trong Menu: Click = Chuyển mục cài đặt (Cursor 0 -> 1 -> 2 -> 0)
             m_menu_cursor = (m_menu_cursor + 1) % 3;
-            if (m_tone_cb) m_tone_cb(1200.0f, 30, 0.15f);
+            if (m_tone_cb) m_tone_cb(1200.0f, 30, 0.08f);
             Serial.printf("[ROTARY] Cursor -> %d (%s)\n",
                           m_menu_cursor,
                           (m_menu_cursor == 0) ? "Do sang" : (m_menu_cursor == 1) ? "Nhiet mau" : "Che do");
@@ -412,27 +483,28 @@ private:
 
     // Thao tác Long Press (>= 1.0s): Ở Home = Mở Menu; Ở Menu = Lưu NVS & Thoát Menu
     void onButtonLongPress() {
-        m_toast_is_reset = false;
+        if (m_qr_active) return; // Giữ màn QR cho tới khi bấm 1 lần để thoát
         if (!m_menu_active) {
             // Ở Home: Nhấn giữ 1s -> Mở Menu cài đặt
             m_menu_active = true;
             m_menu_cursor = 0;
-            if (m_tone_cb) m_tone_cb(1000.0f, 40, 0.18f);
+            if (m_tone_cb) m_tone_cb(1000.0f, 40, 0.08f);
             m_oled_need_refresh = true;
             Serial.println(F("[ROTARY] Menu Opened via Long-Press (1.0s). Cursor at: Do sang"));
         } else {
             // Ở trong Menu: Nhấn giữ 1s -> Lưu NVS vĩnh viễn & Thoát Menu
             m_menu_active = false;
             m_is_quick_adjust = false;
-            m_show_toast_until = millis() + 1200; // Toast xác nhận 1.2s
+            m_toast_type = TOAST_SETTINGS_SAVED;
+            m_show_toast_until = millis() + 1200; // Thông báo "DA LUU CAI DAT" trong 1.2s
 
             saveToNvs();
             applyPwm();
 
             if (m_tone_cb) {
-                m_tone_cb(880.0f, 60, 0.20f);
-                delay(20);
-                m_tone_cb(1318.5f, 100, 0.20f); // Chuông đôi xác nhận
+                m_tone_cb(880.0f, 50, 0.08f);
+                delay(15);
+                m_tone_cb(1318.5f, 80, 0.08f); // Chuông đôi êm dịu, bảo vệ nguồn 3.3V cho OLED
             }
 
             m_oled_need_refresh = true;
@@ -441,12 +513,12 @@ private:
         }
     }
 
-    // Thao tác Very Long Press (>= 3.0s): Reset toàn bộ bộ đếm xả pin (T_xa & Used mAh)
+    // Thao tác Very Long Press (>= 3.0s): Calibrate pin 100% / Reset bộ đếm xả pin
     void onButtonVeryLongPress() {
         m_menu_active = false;
         m_is_quick_adjust = false;
-        m_toast_is_reset = true;
-        m_show_toast_until = millis() + 1800; // Hiện thông báo 1.8s
+        m_toast_type = TOAST_BATTERY_RESET;
+        m_show_toast_until = millis() + 1800; // Toast thông báo 1.8s
         m_oled_need_refresh = true;
 
         if (m_reset_cb) {
@@ -458,11 +530,12 @@ private:
             delay(30);
             m_tone_cb(2000.0f, 120, 0.25f);
         }
-        Serial.println(F("[ROTARY] VERY LONG PRESS (3s) -> BATTERY DISCHARGE TEST RESET!"));
+        Serial.println(F("[ROTARY] VERY LONG PRESS (3s) -> BATTERY DISCHARGE TEST RESET / FULL CALIBRATION!"));
     }
 
     // Thao tác Xoay núm vặn
     void onRotaryTurn(int dir) {
+        if (m_qr_active) return; // Đang mở màn hình QR: bỏ qua xoay để tránh chỉnh đèn nhầm
         if (!m_menu_active) {
             // Ở màn hình Home: Quick Adjust độ sáng trực tiếp
             if (m_brightness == 0 && dir > 0) {
@@ -476,6 +549,7 @@ private:
 
             applyPwm();
             m_is_quick_adjust = true;
+            m_toast_type = TOAST_QUICK_BRIGHTNESS;
             m_show_toast_until = millis() + 900; // Toast 900ms
             m_oled_need_refresh = true;
 

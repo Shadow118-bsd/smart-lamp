@@ -300,7 +300,7 @@ def dispatch_hardware_control_action():
     Transmits active g_system_state to ESP32 hardware via Serial COM and Wi-Fi UDP
     so physical MOSFET LED pins (PIN_LED_WARM=13, PIN_LED_COOL=1) update in real-time (~1ms delay).
     """
-    global g_serial_obj, g_system_state, g_status
+    global g_serial_obj, g_system_state, g_status, g_serial_lock
     pwr = 1 if g_system_state.get("power", True) else 0
     br = int(g_system_state.get("brightness", 70))
     cct = int(g_system_state.get("cct", 4000))
@@ -308,23 +308,27 @@ def dispatch_hardware_control_action():
 
     cmd_str = f"[SET_LAMP:{pwr}:{br}:{cct}:{mode}]\n"
 
-    # 1. Send via USB Serial COM port if open
-    if g_serial_obj and g_serial_obj.is_open:
-        try:
-            g_serial_obj.write(cmd_str.encode('utf-8'))
-            g_serial_obj.flush()
-            print(f"[ACTION DISPATCH SERIAL] Sent: {cmd_str.strip()}")
-        except Exception as e:
-            print(f"[ACTION DISPATCH SERIAL ERROR] {e}")
+    # 1. Send via USB Serial COM port if open (guarded by mutex)
+    with g_serial_lock:
+        if g_serial_obj and g_serial_obj.is_open:
+            try:
+                g_serial_obj.write(cmd_str.encode('utf-8'))
+                g_serial_obj.flush()
+                print(f"[ACTION DISPATCH SERIAL] Sent: {cmd_str.strip()}")
+            except Exception as e:
+                print(f"[ACTION DISPATCH SERIAL ERROR] {e}")
 
     # 2. Send via Wi-Fi UDP port 12347 & 12346 to ESP32
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 
-        target_ips = ["255.255.255.255"]
+        local_ip = get_local_ip()
+        parts = local_ip.split(".")
+        subnet_bcast = f"{parts[0]}.{parts[1]}.{parts[2]}.255" if len(parts) == 4 else "255.255.255.255"
+        target_ips = [subnet_bcast, "255.255.255.255"]
         esp_ip = g_status.get("esp_ip")
-        if esp_ip and esp_ip != "Waiting..." and esp_ip not in target_ips:
+        if esp_ip and esp_ip != "Waiting..." and not esp_ip.startswith("ESP32-S3") and esp_ip not in target_ips:
             target_ips.insert(0, esp_ip)
 
         for ip in target_ips:
@@ -334,7 +338,7 @@ def dispatch_hardware_control_action():
             except Exception:
                 pass
         sock.close()
-        print(f"[ACTION DISPATCH UDP] Broadcasted: {cmd_str.strip()}")
+        print(f"[ACTION DISPATCH UDP] Broadcasted to {target_ips}: {cmd_str.strip()}")
     except Exception as e:
         print(f"[ACTION DISPATCH UDP ERROR] {e}")
 
@@ -403,6 +407,10 @@ def update_system_state(actions):
 
         if cmd == 1:
             g_system_state["power"] = True
+            # When turning on, ensure brightness is restored to at least 80% if 0 or off
+            if g_system_state.get("brightness", 0) <= 0:
+                prev_b = g_previous_state.get("brightness", 80)
+                g_system_state["brightness"] = prev_b if prev_b > 0 else 80
             if "tắt đèn" in applied_descriptions:
                 applied_descriptions.remove("tắt đèn")
             if "bật đèn" not in applied_descriptions:
@@ -867,8 +875,8 @@ def rank_and_disambiguate_asr_candidates(raw_res_input, raw_rms):
 
 COMMAND_DICTIONARY = [
     # (Phrases List, CmdType, DefaultVal, DefaultMode, DisplayName)
-    (["bật đèn", "mở đèn", "sáng đèn", "bật sáng", "cho đèn sáng", "bặt đèn", "bật lên"], 1, 0, 0, "Bật Đèn"),
-    (["tắt đèn", "tắt đi", "tắt hết", "tắt sáng", "tắt đền", "tắt máy"], 2, 0, 0, "Tắt Đèn"),
+    (["bật đèn", "mở đèn", "sáng đèn", "bật sáng", "cho đèn sáng", "bặt đèn", "bật lên", "bật đèn lên", "bật đèn đi", "bật cái đèn", "bật đèn nào", "bật điện", "mở điện"], 1, 0, 0, "Bật Đèn"),
+    (["tắt đèn", "tắt đi", "tắt hết", "tắt sáng", "tắt đền", "tắt máy", "tắt đèn đi", "tắt điện", "tắt cái đèn", "tắt nguồn điện"], 2, 0, 0, "Tắt Đèn"),
     
     # Revert / History Stack State Restorations (CMD 10)
     (["chế độ cũ", "chuyển lại chế độ cũ", "trở về chế độ cũ", "quay lại chế độ cũ", "trở về trạng thái ban đầu", "khôi phục trạng thái", "trở về ban đầu", "chế độ trước", "quay lại ban đầu", "về chế độ cũ"], 10, 0, 0, "Khôi Phục Trạng Thái Trước"),
@@ -895,9 +903,26 @@ def parse_vietnamese_command(speech_text):
     if not text:
         return 0, 0, 0, "Chưa có lời nói", 0.0, "ABSOLUTE"
 
-    # Extract numeric values (e.g. "tăng sáng 20%", "độ sáng lên 100%")
+    # Extract numeric values (e.g. "tăng sáng 20%", "độ sáng lên 100%", "tám mươi", "tám lăm")
     numbers = re.findall(r'\d+', text)
     custom_val = int(numbers[0]) if numbers else None
+    if custom_val is None:
+        vn_num_map = [
+            ("một trăm", 100), ("trăm", 100),
+            ("chín mươi lăm", 95), ("chín lăm", 95), ("chín mươi", 90),
+            ("tám mươi lăm", 85), ("tám lăm", 85), ("tám mươi", 80),
+            ("bảy mươi lăm", 75), ("bảy lăm", 75), ("bảy mươi", 70),
+            ("sáu mươi lăm", 65), ("sáu lăm", 65), ("sáu mươi", 60),
+            ("năm mươi lăm", 55), ("năm lăm", 55), ("năm mươi", 50),
+            ("bốn mươi lăm", 45), ("bốn lăm", 45), ("bốn mươi", 40),
+            ("ba mươi lăm", 35), ("ba lăm", 35), ("ba mươi", 30),
+            ("hai mươi lăm", 25), ("hai lăm", 25), ("hai mươi", 20),
+            ("mười lăm", 15), ("mười", 10), ("không", 0)
+        ]
+        for vn_word, vn_val in vn_num_map:
+            if vn_word in text:
+                custom_val = vn_val
+                break
 
     # Check if this clause is specifically Brightness Control (CMD 3)
     is_explicit_brightness = (
@@ -1296,6 +1321,13 @@ def audio_receiver_thread():
     last_packet_time = 0.0
     last_sse_audio_push = 0.0
 
+    # Hardware INMP441 Continuous Voice Utterance Detector
+    udp_pre_roll = collections.deque(maxlen=8)
+    udp_speech_buffer = bytearray()
+    udp_silence_count = 0
+    udp_is_speaking = False
+    udp_speech_start_time = 0.0
+
     try:
         while True:
             data, addr = sock.recvfrom(2048)
@@ -1324,7 +1356,8 @@ def audio_receiver_thread():
                 except Exception:
                     peak_amp = int(raw_rms * 1.414)
 
-                is_voice = (peak_amp >= 450 or raw_rms >= 16.0)
+                # Dual-condition verification: requires both vocal RMS energy and peak amplitude
+                is_voice = (peak_amp >= 550 and raw_rms >= 22.0) or (raw_rms >= 35.0)
 
                 g_status["mic_online"] = True
                 g_status["mic_active"] = True
@@ -1345,6 +1378,38 @@ def audio_receiver_thread():
                 if g_is_recording:
                     g_active_pcm_data.extend(data)
                     g_status["active_audio_kb"] = round(len(g_active_pcm_data) / 1024.0, 1)
+                elif not g_is_streaming_voice and (now >= g_speaker_mute_until):
+                    # Always-On Hardware INMP441 Voice Recognition & Wake Word Pipeline
+                    if not udp_is_speaking:
+                        udp_pre_roll.append(data)
+                        if is_voice:
+                            udp_is_speaking = True
+                            udp_speech_start_time = now
+                            udp_speech_buffer.clear()
+                            for pr in udp_pre_roll:
+                                udp_speech_buffer.extend(pr)
+                            udp_speech_buffer.extend(data)
+                            udp_silence_count = 0
+                    else:
+                        udp_speech_buffer.extend(data)
+                        if is_voice:
+                            udp_silence_count = 0
+                        else:
+                            udp_silence_count += 1
+
+                        utterance_dur = now - udp_speech_start_time
+                        if (udp_silence_count >= 10 and utterance_dur >= 0.4) or (utterance_dur >= 6.5):
+                            udp_payload = bytes(udp_speech_buffer)
+                            udp_speech_buffer.clear()
+                            udp_is_speaking = False
+                            udp_silence_count = 0
+                            if len(udp_payload) >= int(16000 * 2 * 0.38):
+                                threading.Thread(
+                                    target=process_voice_utterance_pipeline,
+                                    args=(udp_payload,),
+                                    kwargs={"source": "ESP32_MIC"},
+                                    daemon=True
+                                ).start()
 
                 # Push rate-limited SSE update (every ~40ms / 25 FPS) for real-time oscilloscope & VU-meter
                 if now - last_sse_audio_push >= 0.040:
@@ -1460,7 +1525,19 @@ def process_incoming_sensor_telemetry(event_data):
         pk = int(m.get("peak", 0))
         g_sensor_data["mic"]["peak"] = pk
         g_sensor_data["mic"]["volume_pct"] = min(100.0, round((pk / 2000.0) * 100.0, 1))
-        g_sensor_data["mic"]["voice_detected"] = (pk >= 450)
+        g_sensor_data["mic"]["voice_detected"] = (pk >= 550)
+
+    if "battery" in event_data:
+        bat = event_data["battery"]
+        if "battery" not in g_sensor_data:
+            g_sensor_data["battery"] = {}
+        g_sensor_data["battery"]["voltage_v"] = float(bat.get("voltage_v", 4.18))
+        g_sensor_data["battery"]["current_ma"] = float(bat.get("current_ma", 0.0))
+        g_sensor_data["battery"]["power_mw"] = float(bat.get("power_mw", 0.0))
+        g_sensor_data["battery"]["percent"] = int(bat.get("percent", 100))
+        g_sensor_data["battery"]["is_charging"] = bool(bat.get("is_charging", False))
+        g_sensor_data["battery"]["power_source"] = str(bat.get("power_source", "MAINS"))
+        g_sensor_data["battery"]["hardware_online"] = bool(bat.get("hardware_online", True))
 
     if "battery" in event_data:
         bat = event_data["battery"]
@@ -1530,6 +1607,8 @@ def event_receiver_thread():
 
 g_serial_active = True
 g_serial_obj = None
+g_serial_lock = threading.Lock()
+g_speaker_mute_until = 0.0
 g_ack_event = threading.Event()
 g_is_streaming_voice = False
 
@@ -1541,42 +1620,67 @@ except ImportError:
 
 def find_esp32_com_port():
     if not HAS_SERIAL:
-        return "COM3"
+        return None
     try:
         import serial.tools.list_ports
         ports = list(serial.tools.list_ports.comports())
         for p in ports:
             desc = p.description.lower()
-            if any(k in desc for k in ["usb", "ch340", "cp210", "esp", "serial", "cdc"]):
+            if any(k in desc for k in ["usb", "ch340", "cp210", "esp", "serial", "cdc", "jtag"]):
                 return p.device
         if ports:
             return ports[0].device
     except Exception:
         pass
-    return "COM3"
+    return None
 
 def serial_receiver_thread():
-    """Background listener for USB Serial COM port to receive sensor telemetry directly."""
-    global g_serial_active, g_serial_obj, g_is_streaming_voice, g_ack_event
+    """Thread-safe background listener for USB Serial COM port to receive sensor telemetry directly."""
+    global g_serial_active, g_serial_obj, g_is_streaming_voice, g_ack_event, g_serial_lock
     if not HAS_SERIAL:
         return
 
+    last_warn_time = 0.0
     while True:
         if not g_serial_active:
             time.sleep(0.5)
             continue
         port = find_esp32_com_port()
+        if not port:
+            if time.time() - last_warn_time > 10.0:
+                last_warn_time = time.time()
+                print("[SERIAL THREAD] Waiting for ESP32 USB cable connection...")
+            time.sleep(1.0)
+            continue
+
         try:
-            g_serial_obj = serial.Serial(port, 115200, timeout=1.0)
+            with g_serial_lock:
+                g_serial_obj = serial.Serial(port, 115200, timeout=0.1)
             print(f"[SERIAL THREAD] Connected to ESP32-S3 on {port}!")
-            while g_serial_active and g_serial_obj and g_serial_obj.is_open:
+
+            while g_serial_active:
                 if g_is_streaming_voice:
-                    time.sleep(0.02)
+                    time.sleep(0.04)
                     continue
-                line = g_serial_obj.readline().decode('utf-8', errors='ignore').strip()
+
+                line = None
+                with g_serial_lock:
+                    if not g_serial_obj or not g_serial_obj.is_open:
+                        break
+                    try:
+                        if g_serial_obj.in_waiting > 0:
+                            line = g_serial_obj.readline().decode('utf-8', errors='ignore').strip()
+                    except Exception as err_rx:
+                        print(f"[SERIAL RX WARN] {err_rx}")
+                        break
+
+                if not line:
+                    time.sleep(0.015)
+                    continue
+
                 if "ACK_READY" in line:
                     g_ack_event.set()
-                elif line and "[TELEMETRY]" in line:
+                elif "[TELEMETRY]" in line:
                     idx = line.find("[TELEMETRY]")
                     json_str = line[idx + len("[TELEMETRY]"):].strip()
                     try:
@@ -1586,15 +1690,18 @@ def serial_receiver_thread():
                         process_incoming_sensor_telemetry(telemetry_obj)
                     except json.JSONDecodeError:
                         pass
+                else:
+                    print(f"[ESP32] {line}")
         except Exception as e:
-            time.sleep(1.5)
+            time.sleep(1.2)
         finally:
-            if g_serial_obj:
-                try:
-                    g_serial_obj.close()
-                except Exception:
-                    pass
-                g_serial_obj = None
+            with g_serial_lock:
+                if g_serial_obj:
+                    try:
+                        g_serial_obj.close()
+                    except Exception:
+                        pass
+                    g_serial_obj = None
 
 
 try:
@@ -1629,7 +1736,7 @@ def play_voice_on_speaker(text, voice="vi-VN-HoaiMyNeural"):
         tts_text = clean_text
 
     def _worker():
-        global g_serial_obj, g_serial_active, g_is_streaming_voice, g_ack_event
+        global g_serial_obj, g_serial_active, g_is_streaming_voice, g_ack_event, g_serial_lock, g_speaker_mute_until
         with g_speaker_voice_lock:
             try:
                 import edge_tts
@@ -1661,133 +1768,139 @@ def play_voice_on_speaker(text, voice="vi-VN-HoaiMyNeural"):
                         print(f"[TTS FAIL BOTH] {ex_g}")
                         return
 
-                # Peak normalization to 26000 (79% max int16 scale) with soft tanh compression
-                # Prevents MAX98357A 3W hardware speaker over-excursion and eliminates digital square-wave buzzing
+                # Peak normalization to 16000 (Loud, crystal clear, unclipped on MAX98357A 3W hardware speaker)
                 raw_float = raw_samples.astype(np.float32)
                 peak = np.max(np.abs(raw_float))
                 if peak > 0:
-                    gain = 26000.0 / peak
+                    gain = 16000.0 / peak
                     boosted = raw_float * gain
-                    # Soft analog limiter to smooth out peak transients
-                    compressed = np.tanh(boosted / 32768.0) * 27000.0
-                    clean_samples = compressed.astype(np.int16)
+                    clean_samples = boosted.astype(np.int16)
                 else:
                     clean_samples = raw_samples
 
                 # If responding to wake word ("Vâng..."), prepend a gentle 180ms prompt chime (C5 -> G5)
                 if clean_text.lower().startswith("vâng"):
                     t1 = np.linspace(0, 0.08, int(16000 * 0.08), False)
-                    s1 = np.sin(2 * np.pi * 523.25 * t1) * 16000 * np.linspace(0.2, 1.0, len(t1))
+                    s1 = np.sin(2 * np.pi * 523.25 * t1) * 4500 * np.linspace(0.2, 1.0, len(t1))
                     t2 = np.linspace(0, 0.12, int(16000 * 0.12), False)
-                    s2 = np.sin(2 * np.pi * 783.99 * t2) * 18000 * np.linspace(1.0, 0.05, len(t2))
+                    s2 = np.sin(2 * np.pi * 783.99 * t2) * 5500 * np.linspace(1.0, 0.05, len(t2))
                     gap = np.zeros(int(16000 * 0.06), dtype=np.float32)
                     chime = np.concatenate([s1, s2, gap]).astype(np.int16)
                     clean_samples = np.concatenate([chime, clean_samples])
 
                 pcm_bytes = clean_samples.tobytes()
                 total_bytes = len(pcm_bytes)
+                duration_sec = total_bytes / 32000.0
+                g_speaker_mute_until = time.time() + duration_sec + 1.2
                 sent_to_hardware = False
 
-                # 1. Stream over USB Serial COM port if connected
-                if g_serial_obj and g_serial_obj.is_open:
+                # 1. Stream over USB Serial COM port if connected (Thread-Safe)
+                with g_serial_lock:
+                    can_stream_serial = (g_serial_obj is not None and g_serial_obj.is_open)
+
+                if can_stream_serial:
                     g_is_streaming_voice = True
                     try:
-                        try:
-                            g_serial_obj.reset_input_buffer()
-                        except Exception:
-                            pass
+                        with g_serial_lock:
+                            try:
+                                g_serial_obj.reset_input_buffer()
+                            except Exception:
+                                pass
 
-                        header = f"[VOICE_START:16000:{total_bytes}]\n".encode('utf-8')
-                        g_serial_obj.write(header)
-                        g_serial_obj.flush()
+                            header = f"[VOICE_START:16000:{total_bytes}]\n".encode('utf-8')
+                            g_serial_obj.write(header)
+                            g_serial_obj.flush()
 
+                        g_ack_event.clear()
                         # Wait up to 1.0s for ESP32 ACK_READY to ensure ESP32 is ready to receive
                         t0 = time.time()
                         got_ack = False
                         while time.time() - t0 < 1.0:
-                            if g_serial_obj.in_waiting > 0:
-                                line = g_serial_obj.readline().decode('utf-8', errors='ignore').strip()
-                                if "ACK_READY" in line:
-                                    got_ack = True
-                                    break
-                            else:
-                                time.sleep(0.01)
+                            if g_ack_event.is_set():
+                                got_ack = True
+                                break
+                            with g_serial_lock:
+                                if g_serial_obj and g_serial_obj.in_waiting > 0:
+                                    line = g_serial_obj.readline().decode('utf-8', errors='ignore').strip()
+                                    if "ACK_READY" in line:
+                                        got_ack = True
+                                        break
+                            time.sleep(0.01)
 
                         chunk_size = 512
                         for offset in range(0, total_bytes, chunk_size):
                             chunk = pcm_bytes[offset:offset+chunk_size]
-                            g_serial_obj.write(chunk)
+                            with g_serial_lock:
+                                if g_serial_obj and g_serial_obj.is_open:
+                                    g_serial_obj.write(chunk)
                             time.sleep(0.002)
 
-                        g_serial_obj.flush()
+                        with g_serial_lock:
+                            if g_serial_obj and g_serial_obj.is_open:
+                                g_serial_obj.flush()
                         sent_to_hardware = True
-                        print(f"[SPEAKER STREAM SERIAL] Spoke '{clean_text[:40]}...' ({total_bytes} bytes) on MAX98357A over Serial! (ACK={got_ack})")
+                        print(f"[SPEAKER STREAM SERIAL] Spoke '{clean_text[:40]}...' ({total_bytes} bytes, {duration_sec:.1f}s) on MAX98357A over Serial! (ACK={got_ack})")
                     except Exception as ex_ser:
                         print(f"[SPEAKER SERIAL ERROR] {ex_ser}")
                     finally:
                         g_is_streaming_voice = False
 
-                # 2. Stream over Wi-Fi UDP (Port 12347) to ESP32 IP & Broadcast
-                try:
-                    udp_spk_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                    udp_spk_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                # 2. Stream over Wi-Fi UDP (Port 12347) ONLY if Serial is not connected
+                if not sent_to_hardware:
+                    try:
+                        udp_spk_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                        udp_spk_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 
-                    header_udp = f"[VOICE_START:16000:{total_bytes}]\n".encode('utf-8')
+                        header_udp = f"[VOICE_START:16000:{total_bytes}]\n".encode('utf-8')
 
-                    target_ips = ["255.255.255.255"]
-                    esp_ip = g_status.get("esp_ip")
-                    if esp_ip and esp_ip != "Waiting..." and esp_ip not in target_ips:
-                        target_ips.insert(0, esp_ip)
+                        esp_ip = g_status.get("esp_ip")
+                        local_ip = get_local_ip()
+                        parts = local_ip.split(".")
+                        subnet_bcast = f"{parts[0]}.{parts[1]}.{parts[2]}.255" if len(parts) == 4 else "255.255.255.255"
+                        if esp_ip and esp_ip != "Waiting..." and not esp_ip.startswith("ESP32-S3"):
+                            target_ips = [esp_ip, subnet_bcast]
+                        else:
+                            target_ips = [subnet_bcast, "255.255.255.255"]
 
-                    for target_ip in target_ips:
-                        try:
-                            udp_spk_sock.sendto(header_udp, (target_ip, 12347))
-                        except Exception:
-                            pass
-
-                    time.sleep(0.03)
-
-                    chunk_size = 512
-                    for offset in range(0, total_bytes, chunk_size):
-                        chunk = pcm_bytes[offset:offset+chunk_size]
                         for target_ip in target_ips:
                             try:
-                                udp_spk_sock.sendto(chunk, (target_ip, 12347))
+                                udp_spk_sock.sendto(header_udp, (target_ip, 12347))
                             except Exception:
                                 pass
-                        time.sleep(0.003)
 
-                    udp_spk_sock.close()
-                    if g_status.get("wifi_connected"):
+                        time.sleep(0.03)
+
+                        chunk_size = 512
+                        for offset in range(0, total_bytes, chunk_size):
+                            chunk = pcm_bytes[offset:offset+chunk_size]
+                            for target_ip in target_ips:
+                                try:
+                                    udp_spk_sock.sendto(chunk, (target_ip, 12347))
+                                except Exception:
+                                    pass
+                            time.sleep(0.003)
+
+                        udp_spk_sock.close()
                         sent_to_hardware = True
-                    print(f"[SPEAKER STREAM UDP] Sent voice stream to ESP32 on port 12347!")
-                except Exception as ex_udp:
-                    print(f"[SPEAKER UDP ERROR] {ex_udp}")
+                        print(f"[SPEAKER STREAM UDP] Sent voice stream to ESP32 ({target_ips[0]}) on port 12347!")
+                    except Exception as ex_udp:
+                        print(f"[SPEAKER UDP ERROR] {ex_udp}")
 
-                # 3. Always play simultaneously on PC/Laptop speaker so the user is 100% guaranteed to hear response
-                try:
-                    import sounddevice as sd
-                    def _play_local():
-                        # Play on default output device (e.g. Headphones TWS)
-                        try:
-                            sd.play(clean_samples, samplerate=16000)
-                            sd.wait()
-                        except Exception as e_sd:
-                            print(f"[PC SPEAKER PLAY WARN] {e_sd}")
-                        # Also find Realtek built-in laptop speakers and play on them if default is Bluetooth/TWS
-                        try:
-                            for idx, dev in enumerate(sd.query_devices()):
-                                if 'Speakers (Realtek' in dev['name'] and dev['max_output_channels'] > 0:
-                                    if idx != sd.default.device[1]:
-                                        sd.play(clean_samples, samplerate=16000, device=idx)
-                                        sd.wait()
-                                    break
-                        except Exception:
-                            pass
-                    threading.Thread(target=_play_local, daemon=True).start()
-                    print(f"[LOCAL PC SPEAKER] Playing voice on PC/Laptop Speaker!")
-                except Exception as ex_sd:
-                    print(f"[LOCAL SPEAKER ERROR] {ex_sd}")
+                # 3. Only play on PC/Laptop speaker as a FALLBACK if hardware speaker was unreachable!
+                # (Prevents dual-speaker echo and acoustic mic feedback loop)
+                if not sent_to_hardware:
+                    try:
+                        import sounddevice as sd
+                        def _play_local():
+                            try:
+                                sd.play(clean_samples, samplerate=16000)
+                                sd.wait()
+                            except Exception as e_sd:
+                                print(f"[PC SPEAKER PLAY WARN] {e_sd}")
+                        threading.Thread(target=_play_local, daemon=True).start()
+                        print(f"[FALLBACK PC SPEAKER] Hardware speaker offline, playing on PC/Laptop Speaker!")
+                    except Exception as ex_sd:
+                        print(f"[LOCAL SPEAKER ERROR] {ex_sd}")
             except Exception as e:
                 print(f"[SPEAKER STREAM ERROR] {e}")
                 # Secondary fallback: send PLAY_CHIME command to ESP32 over Serial & UDP
@@ -1807,12 +1920,13 @@ def play_voice_on_speaker(text, voice="vi-VN-HoaiMyNeural"):
 
     threading.Thread(target=_worker, daemon=True).start()
 
-def process_voice_utterance_pipeline(raw_pcm, session_id=None):
+def process_voice_utterance_pipeline(raw_pcm, session_id=None, source="LAPTOP_MIC"):
     """
     Unified Voice & Wake Word Analysis Pipeline.
     Invoked either by:
-    1. Continuous 24/7 background VAD listener
-    2. Manual 1-click recording button on Web Dashboard
+    1. Continuous 24/7 background VAD listener (source="LAPTOP_MIC")
+    2. ESP32 INMP441 Hardware Microphone over UDP (source="ESP32_MIC")
+    3. Manual 1-click recording button on Web Dashboard
     """
     global g_transcripts, g_wake_window_until, g_status, g_serial_obj
     if not raw_pcm or len(raw_pcm) < 3200:
@@ -1926,42 +2040,50 @@ def process_voice_utterance_pipeline(raw_pcm, session_id=None):
                 mode = primary["mode"]
                 intent_name = primary["intent_name"]
     else:
-        direct_actions = parse_multi_intent_speech(text_result)
-        valid_cmd = any(a.get("cmd", 0) > 0 for a in direct_actions)
-        if in_wake_window or valid_cmd:
-            actions = direct_actions
-            unified_speech = update_system_state(actions)
-            dispatch_hardware_control_action()
-            speech_resp = unified_speech if unified_speech else "Đã nhận câu lệnh của bạn!"
-            engine_name = "Local Fast Path (~1ms)"
-            if actions and len(actions) > 0:
-                primary = actions[0]
-                cmd_type = primary["cmd"]
-                val = primary["val"]
-                mode = primary["mode"]
-                intent_name = primary["intent_name"]
-                if not speech_resp and "speech_response" in primary:
-                    speech_resp = primary["speech_response"]
-            g_wake_window_until = 0.0 # Clear window
+        # User spoke WITHOUT a wake word
+        if in_wake_window:
+            # Active 8.0s window following a previous wake word ("Hey Shine" / "Đèn ơi")
+            direct_actions = parse_multi_intent_speech(text_result)
+            valid_cmd = any(a.get("cmd", 0) > 0 for a in direct_actions)
+            if valid_cmd:
+                actions = direct_actions
+                unified_speech = update_system_state(actions)
+                dispatch_hardware_control_action()
+                speech_resp = unified_speech if unified_speech else "Đã nhận câu lệnh của bạn!"
+                engine_name = "Local Fast Path (~1ms)"
+                if actions and len(actions) > 0:
+                    primary = actions[0]
+                    cmd_type = primary["cmd"]
+                    val = primary["val"]
+                    mode = primary["mode"]
+                    intent_name = primary["intent_name"]
+                    if not speech_resp and "speech_response" in primary:
+                        speech_resp = primary["speech_response"]
+                g_wake_window_until = 0.0 # Clear window after successful execution
+            else:
+                # Spoke during wake window but command was not recognized
+                speech_resp = "Tôi chưa rõ lệnh này. Bạn muốn bật đèn, tắt đèn hay chỉnh độ sáng?"
+                g_wake_window_until = now + 6.0
+                engine_name = "Wake Window Follow-up"
+                actions = [{
+                    "clause": text_result,
+                    "cmd": 0,
+                    "val": 0,
+                    "mode": 0,
+                    "intent_name": "Lệnh không rõ",
+                    "score": confidence,
+                    "engine": engine_name
+                }]
         else:
-            # Do NOT silently discard! Show on dashboard so user knows mic heard them!
-            intent_name = "Chưa khớp lệnh (Mẹo: Nói 'Đèn ơi' hoặc 'Bật đèn')"
-            engine_name = "Giám Sát Giọng Nói"
-            speech_resp = ""
-            actions = [{
-                "clause": text_result,
-                "cmd": 0,
-                "val": 0,
-                "mode": 0,
-                "intent_name": intent_name,
-                "score": confidence,
-                "engine": engine_name
-            }]
+            # STRICT WAKE WORD FILTER: Completely ignore speech without wake word!
+            print(f"[WAKE WORD FILTER - IGNORED] Speech: '{text_result}' (Ignored: continuous mic requires 'Hey Shine' / 'Đèn ơi')")
+            return None
 
     if speech_resp:
         speech_resp = clean_text_for_tts(speech_resp)
 
     timestamp_str = time.strftime("%H:%M:%S")
+    mic_source_label = "Micro Mạch ESP32 (Wi-Fi)" if source == "ESP32_MIC" else "Micro Laptop/PC (Dự Phòng)"
     item = {
         "id": str(int(time.time() * 1000)),
         "time": timestamp_str,
@@ -1976,15 +2098,19 @@ def process_voice_utterance_pipeline(raw_pcm, session_id=None):
         "confidence": confidence,
         "rms": raw_rms,
         "volume": raw_vol,
-        "wav_file": filename
+        "wav_file": filename,
+        "source": source,
+        "mic_source": mic_source_label
     }
     g_transcripts.insert(0, item)
     if len(g_transcripts) > 30:
         g_transcripts.pop()
 
+    print(f"[VOICE PIPELINE] [{mic_source_label}] Recognized: '{text_result}' -> {intent_name} (Response: '{speech_resp[:40]}...')")
+
     notify_sse_clients()
 
-    if speech_resp and (has_wake or in_wake_window or valid_cmd):
+    if speech_resp:
         play_voice_on_speaker(speech_resp)
 
     return item
@@ -2014,17 +2140,12 @@ def continuous_voice_listener_thread():
         try:
             with sd.RawInputStream(samplerate=16000, blocksize=CHUNK_SAMPLES, channels=1, dtype='int16') as stream:
                 while True:
-                    # Echo Cancellation / Self-Muting: Mute when speaker is actively speaking
-                    if g_is_streaming_voice:
-                        last_speaker_mute_time = time.time()
+                    # Echo Cancellation / Self-Muting: Mute when speaker is actively speaking or reverberating
+                    if g_is_streaming_voice or (time.time() < g_speaker_mute_until):
                         time.sleep(0.04)
                         pre_roll_chunks.clear()
                         speech_buffer.clear()
                         is_speaking = False
-                        continue
-
-                    if time.time() - last_speaker_mute_time < 0.8:
-                        time.sleep(0.03)
                         continue
 
                     if g_is_recording:
@@ -2045,7 +2166,8 @@ def continuous_voice_listener_thread():
                         g_latest_waveform_samples = extract_waveform_samples(chunk_data, 64)
                         g_latest_spectrogram_bins = extract_spectrogram_bins(chunk_data, 32)
 
-                    is_voice_frame = (chunk_rms >= 13.0 or chunk_peak >= 360)
+                    # Robust VAD threshold: isolates direct human speech and ignores low room murmur/echo
+                    is_voice_frame = (chunk_rms >= 16.0 or chunk_peak >= 380)
 
                     if not is_speaking:
                         pre_roll_chunks.append(chunk_data)
@@ -2066,8 +2188,8 @@ def continuous_voice_listener_thread():
 
                         utterance_duration = time.time() - speech_start_time
 
-                        # Utterance finished if silence >= 896ms (14 frames) or duration >= 6.5s
-                        should_finish = (silence_count >= 14 and utterance_duration >= 0.5) or (utterance_duration >= 6.5)
+                        # Utterance finished if silence >= 768ms (12 frames) or duration >= 6.5s
+                        should_finish = (silence_count >= 12 and utterance_duration >= 0.4) or (utterance_duration >= 6.5)
 
                         if should_finish:
                             pcm_payload = bytes(speech_buffer)
@@ -2079,6 +2201,7 @@ def continuous_voice_listener_thread():
                                 threading.Thread(
                                     target=process_voice_utterance_pipeline,
                                     args=(pcm_payload,),
+                                    kwargs={"source": "LAPTOP_MIC"},
                                     daemon=True
                                 ).start()
 
@@ -2088,7 +2211,7 @@ def continuous_voice_listener_thread():
 
 # Thread 3: HTTP Web Server & Interactive API
 class DashboardHandler(http.server.SimpleHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+    protocol_version = "HTTP/1.0"
 
     def log_message(self, format, *args):
         return
@@ -2111,6 +2234,7 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
                     g_system_state["mode_name"] = data.get("mode_name", "Chế Độ Học Bài")
 
                 print(f"[CONTEXT APPLY] Applied target state: {g_system_state}")
+                dispatch_hardware_control_action()
                 notify_sse_clients()
                 self.send_response(200)
                 self.send_header('Content-type', 'application/json')
@@ -2208,14 +2332,15 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
 
         if self.path.startswith('/api/speaker/test'):
             ok = False
-            if g_serial_obj and g_serial_obj.is_open:
-                try:
-                    g_serial_obj.write(b"PLAY_CHIME\n")
-                    g_serial_obj.flush()
-                    ok = True
-                    print("[SPEAKER API] Sent PLAY_CHIME command to ESP32 over Serial!")
-                except Exception as e:
-                    print(f"[SPEAKER API ERROR] {e}")
+            with g_serial_lock:
+                if g_serial_obj and g_serial_obj.is_open:
+                    try:
+                        g_serial_obj.write(b"PLAY_CHIME\n")
+                        g_serial_obj.flush()
+                        ok = True
+                        print("[SPEAKER API] Sent PLAY_CHIME command to ESP32 over Serial!")
+                    except Exception as e:
+                        print(f"[SPEAKER API ERROR] {e}")
             try:
                 udp_spk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 udp_spk.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -3166,7 +3291,6 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
                     hint.style.color = '#94a3b8';
                     if (data.item && data.item.speech_response) {
                         g_lastSpokenId = data.item.id;
-                        speakAiText(data.item.speech_response);
                     }
                 }
                 btn.disabled = false;
@@ -3500,9 +3624,6 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
                         g_initialLoadDone = true;
                     } else if (latest.id && latest.id !== g_lastSpokenId) {
                         g_lastSpokenId = latest.id;
-                        if (latest.speech_response && latest.text !== "Không thu được" && !isRecording) {
-                            speakAiText(latest.speech_response);
-                        }
                     }
 
                     const scriptList = document.getElementById('script-list');
@@ -3536,13 +3657,19 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
                             <div class="script-item">
                                 <div class="script-header">
                                     <span>${item.time}</span>
-                                    <span style="display: flex; gap: 12px; align-items: center;">
+                                    <span style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+                                        <span style="color: ${item.source === 'ESP32_MIC' ? '#34d399' : '#f59e0b'}; font-weight: 700; background: rgba(15, 23, 42, 0.6); padding: 2px 8px; border-radius: 4px; border: 1px solid ${item.source === 'ESP32_MIC' ? '#059669' : '#d97706'};">${item.mic_source || (item.source === 'ESP32_MIC' ? 'Micro Mạch Đèn' : 'Micro Laptop')}</span>
                                         <span style="color: ${item.engine && item.engine.includes('Ollama') ? '#c084fc' : '#34d399'}; font-weight: 700; background: rgba(15, 23, 42, 0.6); padding: 2px 8px; border-radius: 4px; border: 1px solid ${item.engine && item.engine.includes('Ollama') ? '#a855f7' : '#059669'};">Engine: ${item.engine || 'Fast Path (~1ms)'}</span>
                                         <span style="color: #a855f7; font-weight: 600;">Âm lượng: ${item.volume || 0}% (RMS: ${item.rms || 0})</span>
                                         <span style="color: #38bdf8; font-weight: 600;">Độ tin cậy: ${item.confidence}%</span>
                                     </span>
                                 </div>
                             <div class="script-text">"${item.text}"</div>
+                            ${item.source !== 'ESP32_MIC' ? `
+                                <div style="color: #fbbf24; font-size: 12px; margin-top: 4px; background: rgba(245, 158, 11, 0.1); padding: 4px 8px; border-radius: 4px; border-left: 2px solid #f59e0b;">
+                                    ⚠️ Lời nói được thu từ <strong>Micro Laptop/PC</strong>. Đèn đang chạy pin cần kết nối Wi-Fi (màn OLED hiện <strong>WF:OK</strong>) để nhận lệnh và phát loa.
+                                </div>
+                            ` : ''}
                             <div class="script-meta">
                                 ${(item.actions && item.actions.length > 1) ? `
                                     <div style="display: flex; flex-direction: column; gap: 4px; margin-top: 4px;">
@@ -3604,61 +3731,30 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
 
         function speakAiText(text, btnElement) {
             if (!text) return;
-            if (g_ttsAudio) {
-                g_ttsAudio.pause();
-                g_ttsAudio = null;
-            }
-            if ('speechSynthesis' in window) {
-                window.speechSynthesis.cancel();
-            }
-
             if (btnElement) {
-                btnElement.innerText = 'Đang phát giọng đọc...';
+                btnElement.innerText = 'Đang phát qua Loa Mạch...';
                 btnElement.disabled = true;
             }
 
-            // Stream audio directly to ESP32 MAX98357A physical speaker only when manually clicking button
-            if (btnElement) {
-                fetch('/api/speaker/speak', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ text: text })
-                }).catch(e => console.error("Speaker stream err:", e));
-            }
-
-            // Also play in browser audio for dual monitoring
-            const audioUrl = '/api/tts?voice=vi-VN-HoaiMyNeural&text=' + encodeURIComponent(text);
-            const audio = new Audio(audioUrl);
-            g_ttsAudio = audio;
-
-            audio.onended = () => {
-                g_ttsAudio = null;
+            // Stream audio directly to ESP32 MAX98357A physical speaker
+            fetch('/api/speaker/speak', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ text: text })
+            }).then(() => {
+                setTimeout(() => {
+                    if (btnElement) {
+                        btnElement.innerText = 'Đọc Giọng Nói AI';
+                        btnElement.disabled = false;
+                    }
+                }, 3500);
+            }).catch(e => {
+                console.error("Speaker stream err:", e);
                 if (btnElement) {
                     btnElement.innerText = 'Đọc Giọng Nói AI';
                     btnElement.disabled = false;
                 }
-            };
-
-            const fallbackWebSpeech = () => {
-                if ('speechSynthesis' in window) {
-                    const utter = new SpeechSynthesisUtterance(text);
-                    utter.lang = 'vi-VN';
-                    utter.rate = 0.95;
-                    utter.onend = () => {
-                        if (btnElement) {
-                            btnElement.innerText = 'Đọc Giọng Nói AI';
-                            btnElement.disabled = false;
-                        }
-                    };
-                    window.speechSynthesis.speak(utter);
-                } else if (btnElement) {
-                    btnElement.innerText = 'Đọc Giọng Nói AI';
-                    btnElement.disabled = false;
-                }
-            };
-
-            audio.onerror = fallbackWebSpeech;
-            audio.play().catch(fallbackWebSpeech);
+            });
         }
 
         function playBrowserChime() {

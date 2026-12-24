@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tem Mã QR Cố Định — Đèn Bàn Thông Minh (Smart Desk Lamp)</title>
+    <!-- Lightweight pure client-side QRCode.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+            background: #f1f5f9;
+            color: #0f172a;
+            padding: 30px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        .header {
+            text-align: center;
+            max-width: 600px;
+            margin-bottom: 24px;
+        }
+        .header h1 {
+            font-size: 22px;
+            color: #0f172a;
+            margin-bottom: 6px;
+        }
+        .header p {
+            font-size: 14px;
+            color: #64748b;
+            line-height: 1.5;
+        }
+        .stickers-grid {
+            display: flex;
+            gap: 24px;
+            flex-wrap: wrap;
+            justify-content: center;
+        }
+        .sticker-card {
+            background: #ffffff;
+            border: 2px dashed #94a3b8;
+            border-radius: 16px;
+            padding: 20px;
+            width: 260px;
+            text-align: center;
+            box-shadow: 0 4px 16px rgba(0,0,0,0.06);
+            position: relative;
+        }
+        .sticker-card.black {
+            background: #0f172a;
+            color: #f8fafc;
+            border: 2px dashed #475569;
+        }
+        .lamp-icon {
+            font-size: 24px;
+            margin-bottom: 4px;
+        }
+        .title {
+            font-size: 15px;
+            font-weight: 800;
+            letter-spacing: 0.5px;
+            text-transform: uppercase;
+            margin-bottom: 2px;
+        }
+        .desc {
+            font-size: 11px;
+            color: #64748b;
+            margin-bottom: 12px;
+        }
+        .black .desc {
+            color: #94a3b8;
+        }
+        .qr-wrapper {
+            background: white;
+            padding: 10px;
+            border-radius: 12px;
+            display: inline-block;
+            margin-bottom: 12px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+        }
+        .info-box {
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 8px;
+            padding: 8px;
+            font-size: 11px;
+            font-family: monospace;
+            text-align: left;
+            line-height: 1.5;
+        }
+        .black .info-box {
+            background: #1e293b;
+            border-color: #334155;
+            color: #cbd5e1;
+        }
+        .info-row {
+            display: flex;
+            justify-content: space-between;
+        }
+        .info-label {
+            color: #64748b;
+        }
+        .black .info-label {
+            color: #94a3b8;
+        }
+        .info-val {
+            font-weight: bold;
+            color: #0284c7;
+        }
+        .black .info-val {
+            color: #38bdf8;
+        }
+        .btn-print {
+            margin-top: 30px;
+            padding: 12px 28px;
+            background: #0284c7;
+            color: white;
+            font-size: 15px;
+            font-weight: 700;
+            border: none;
+            border-radius: 10px;
+            cursor: pointer;
+            box-shadow: 0 4px 14px rgba(2,132,199,0.4);
+        }
+        .btn-print:hover {
+            background: #0369a1;
+        }
+        @media print {
+            body {
+                background: white;
+                padding: 0;
+            }
+            .header, .btn-print {
+                display: none;
+            }
+            .sticker-card {
+                box-shadow: none;
+                border: 1px dashed #cbd5e1;
+                page-break-inside: avoid;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>💡 TEM MÃ QR CỐ ĐỊNH DÁN ĐÈN BÀN THÔNG MINH</h1>
+        <p>In mẫu tem dưới đây, cắt theo đường viền và dán lên đế hoặc thân đèn. Người dùng chỉ cần mở Camera điện thoại quét mã QR là sẽ tự động kết nối và mở trang cài đặt Wi-Fi Captive Portal.</p>
+    </div>
+
+    <div class="stickers-grid">
+        <!-- White Theme Sticker -->
+        <div class="sticker-card">
+            <div class="lamp-icon">💡</div>
+            <div class="title">SMART DESK LAMP</div>
+            <div class="desc">QUÉT MÃ ĐỂ KẾT NỐI WI-FI</div>
+            <div class="qr-wrapper" id="qr-white"></div>
+            <div class="info-box">
+                <div class="info-row"><span class="info-label">Wi-Fi:</span> <span class="info-val">SmartLamp-AI</span></div>
+                <div class="info-row"><span class="info-label">Pass:</span> <span class="info-val">12345678</span></div>
+                <div class="info-row"><span class="info-label">Cổng:</span> <span class="info-val">192.168.4.1</span></div>
+            </div>
+        </div>
+
+        <!-- Dark Minimal Theme Sticker -->
+        <div class="sticker-card black">
+            <div class="lamp-icon">💡</div>
+            <div class="title">SMART DESK LAMP</div>
+            <div class="desc">QUÉT MÃ ĐỂ KẾT NỐI WI-FI</div>
+            <div class="qr-wrapper" id="qr-black"></div>
+            <div class="info-box">
+                <div class="info-row"><span class="info-label">Wi-Fi:</span> <span class="info-val">SmartLamp-AI</span></div>
+                <div class="info-row"><span class="info-label">Pass:</span> <span class="info-val">12345678</span></div>
+                <div class="info-row"><span class="info-label">Cổng:</span> <span class="info-val">192.168.4.1</span></div>
+            </div>
+        </div>
+    </div>
+
+    <button class="btn-print" onclick="window.print()">🖨️ IN TEM DÁN (Ctrl + P)</button>
+
+    <script>
+        // Wi-Fi QR Code Standard Syntax:
+        // WIFI:S:<SSID>;T:<WPA|WEP|nopass>;P:<password>;;
+        const qrContent = "WIFI:S:SmartLamp-AI;T:WPA;P:12345678;;";
+
+        new QRCode(document.getElementById("qr-white"), {
+            text: qrContent,
+            width: 140,
+            height: 140,
+            colorDark: "#000000",
+            colorLight: "#ffffff",
+            correctLevel: QRCode.CorrectLevel.M
+        });
+
+        new QRCode(document.getElementById("qr-black"), {
+            text: qrContent,
+            width: 140,
+            height: 140,
+            colorDark: "#000000",
+            colorLight: "#ffffff",
+            correctLevel: QRCode.CorrectLevel.M
+        });
+    </script>
+</body>
+</html>
