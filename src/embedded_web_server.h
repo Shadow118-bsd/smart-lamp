@@ -1409,11 +1409,27 @@ inline void handle_api_data() {
     s_server.send(200, "application/json", json_buf);
 }
 
+inline void load_mic_mute_from_nvs() {
+    Preferences prefs;
+    prefs.begin("smart_lamp", true);
+    g_mic_user_muted = prefs.getBool("mic_muted", false);
+    prefs.end();
+    Serial.printf("[MIC NVS] Restored mic_muted=%s\n", g_mic_user_muted ? "true" : "false");
+}
+
+inline void save_mic_mute_to_nvs(bool muted) {
+    Preferences prefs;
+    prefs.begin("smart_lamp", false);
+    prefs.putBool("mic_muted", muted);
+    prefs.end();
+    Serial.printf("[MIC NVS] Saved mic_muted=%s\n", muted ? "true" : "false");
+}
+
 inline void handle_api_lamp() {
-    int pwr = -1;
-    int br = -1;
-    int cct = -1;
-    int mode = -1;
+    int pwr  = (lighting.getBrightness() > 0) ? 1 : 0;
+    int br   = (lighting.getBrightness() > 0) ? lighting.getBrightness() : lighting.getSavedBrightness();
+    int cct  = lighting.getCct();
+    int mode = lighting.getMode();
 
     if (s_server.hasArg("pwr")) pwr = s_server.arg("pwr").toInt();
     if (s_server.hasArg("br")) br = s_server.arg("br").toInt();
@@ -1428,7 +1444,11 @@ inline void handle_api_lamp() {
 
 inline void handle_api_mic() {
     if (s_server.hasArg("mute")) {
-        g_mic_user_muted = (s_server.arg("mute").toInt() != 0);
+        bool new_muted = (s_server.arg("mute").toInt() != 0);
+        if (new_muted != g_mic_user_muted) {
+            g_mic_user_muted = new_muted;
+            save_mic_mute_to_nvs(g_mic_user_muted);
+        }
         Serial.printf("[MIC] Hardware INMP441 %s via Web API\n", g_mic_user_muted ? "MUTED" : "UNMUTED");
     }
     char resp[96];

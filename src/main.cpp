@@ -72,6 +72,7 @@ WiFiUDP udp;
 WiFiUDP udp_audio;
 WiFiUDP udp_speaker;
 volatile bool g_udp_ready = false;
+volatile unsigned long g_udp_backoff_until_ms = 0;
 IPAddress g_server_ip(0, 0, 0, 0); // Dynamically bound only when a real PC Server handshakes via LAN Discovery (prevents 1.3s ARP stall!)
 
 // 🔒 LOCKED SENSORS SUBSYSTEM INSTANCE (BME280 + VL53L0X + PIR)
@@ -239,6 +240,7 @@ void setup() {
 
     // 6. Initialize INMP441 I2S Microphone (WS=GPIO 4, SCK=GPIO 5, SD=GPIO 6 on I2S_NUM_0)
     init_i2s_microphone();
+    load_mic_mute_from_nvs(); // Restore persisted user mic mute preference across reboots
 
     // 7. Quiet Rail Settling + Re-anchor Welcome Screen cleanly after speaker auto-shutdown
     delay(250);
@@ -426,12 +428,27 @@ void loop() {
                 if (pkt.startsWith("[VOICE_PULL:")) {
                     int idx1 = pkt.indexOf(':');
                     int idx2 = pkt.indexOf(':', idx1 + 1);
-                    int idx3 = pkt.indexOf(']', idx2 + 1);
-                    if (idx2 > 0 && idx3 > 0) {
-                        uint32_t total_bytes = pkt.substring(idx2 + 1, idx3).toInt();
-                        if (total_bytes > 0 && total_bytes < 2000000) {
-                            stream_audio_from_http_tcp(total_bytes);
+                    int idx3 = pkt.indexOf(':', idx2 + 1);
+                    int idx_end = pkt.indexOf(']', idx2 + 1);
+                    if (idx2 > 0 && idx_end > 0) {
+                        uint32_t total_bytes = 0;
+                        uint32_t tts_id = 0;
+                        if (idx3 > 0 && idx3 < idx_end) {
+                            total_bytes = pkt.substring(idx2 + 1, idx3).toInt();
+                            tts_id = pkt.substring(idx3 + 1, idx_end).toInt();
+                        } else {
+                            total_bytes = pkt.substring(idx2 + 1, idx_end).toInt();
                         }
+                        if (total_bytes > 0 && total_bytes < 2000000) {
+                            stream_audio_from_http_tcp(total_bytes, tts_id);
+                        }
+                    }
+                } else if (pkt.startsWith("[SET_DND:")) {
+                    int idx1 = pkt.indexOf(':');
+                    int idx_end = pkt.indexOf(']', idx1 + 1);
+                    if (idx1 > 0 && idx_end > 0) {
+                        bool dnd_on = (pkt.substring(idx1 + 1, idx_end).toInt() != 0);
+                        offline_reflex.setDndMode(dnd_on);
                     }
                 } else if (pkt.startsWith("[VOICE_START:")) {
                     int idx1 = pkt.indexOf(':');
@@ -474,20 +491,57 @@ void loop() {
     bool pc_server_active = (g_udp_ready && WiFi.status() == WL_CONNECTED &&
                              g_server_ip != IPAddress(0, 0, 0, 0) && !offline_reflex.isOffline());
 
-    // 🔒 Broadcast Telemetry (every 100ms on Serial, plus UDP only when PC Server is online)
+    // 🔒 Broadcast Telemetry (every 100ms on Serial, plus UDP every 300ms when PC Server is online & not in ENOMEM backoff)
     static unsigned long s_last_telemetry_call_ms = 0;
+    static unsigned long s_last_udp_sensor_ms = 0;
     if (now - s_last_telemetry_call_ms >= 100) {
         s_last_telemetry_call_ms = now;
-        WiFiUDP* udp_target = pc_server_active ? &udp : nullptr;
+        bool send_udp_now = pc_server_active && (now >= g_udp_backoff_until_ms) && (now - s_last_udp_sensor_ms >= 300);
+        if (send_udp_now) s_last_udp_sensor_ms = now;
+        WiFiUDP* udp_target = send_udp_now ? &udp : nullptr;
         sensors.broadcastTelemetry(udp_target, g_server_ip, UDP_TELEMETRY_PORT, g_speaker_online, g_oled_online, g_mic_online, g_mic_active_listening, g_mic_last_peak);
     }
 
-    // ⚡ Broadcast Battery Telemetry (Every 500ms on Serial, plus UDP only when PC Server is online)
+    // ⚡ Broadcast Battery Telemetry (Every 500ms on Serial, plus UDP every 1000ms when PC Server is online & not in ENOMEM backoff)
     static unsigned long s_last_bat_telemetry_ms = 0;
+    static unsigned long s_last_udp_bat_ms = 0;
     if (now - s_last_bat_telemetry_ms >= 500) {
         s_last_bat_telemetry_ms = now;
-        WiFiUDP* udp_target = pc_server_active ? &udp : nullptr;
+        bool send_bat_udp = pc_server_active && (now >= g_udp_backoff_until_ms) && (now - s_last_udp_bat_ms >= 1000);
+        if (send_bat_udp) s_last_udp_bat_ms = now;
+        WiFiUDP* udp_target = send_bat_udp ? &udp : nullptr;
         power.broadcastTelemetry(udp_target, g_server_ip, UDP_TELEMETRY_PORT);
+    }
+
+    // 💡 Sync live Lighting State (pwr/br/cct/mode) back to PC Server on change or every 1000ms (fixes State Desync!)
+    if (pc_server_active && now >= g_udp_backoff_until_ms) {
+        static int s_last_sent_pwr = -1;
+        static int s_last_sent_br = -1;
+        static int s_last_sent_cct = -1;
+        static int s_last_sent_mode = -1;
+        static unsigned long s_last_lamp_sync_ms = 0;
+        int cur_br = lighting.getBrightness();
+        int cur_pwr = (cur_br > 0) ? 1 : 0;
+        int cur_cct = lighting.getCct();
+        int cur_mode = lighting.getMode();
+        bool changed = (cur_pwr != s_last_sent_pwr || cur_br != s_last_sent_br ||
+                        cur_cct != s_last_sent_cct || cur_mode != s_last_sent_mode);
+        if (changed || (now - s_last_lamp_sync_ms >= 1000)) {
+            s_last_sent_pwr = cur_pwr;
+            s_last_sent_br = cur_br;
+            s_last_sent_cct = cur_cct;
+            s_last_sent_mode = cur_mode;
+            s_last_lamp_sync_ms = now;
+            char lamp_buf[96];
+            snprintf(lamp_buf, sizeof(lamp_buf),
+                     "{\"type\":\"LAMP_STATE\",\"pwr\":%d,\"br\":%d,\"cct\":%d,\"mode\":%d}",
+                     cur_pwr, cur_br, cur_cct, cur_mode);
+            udp.beginPacket(g_server_ip, UDP_TELEMETRY_PORT);
+            udp.write((const uint8_t*)lamp_buf, strlen(lamp_buf));
+            if (!udp.endPacket()) {
+                g_udp_backoff_until_ms = now + 400;
+            }
+        }
     }
 
     // Cooperative 2ms yield on Core 1: feeds IDLE1 Watchdog (eliminates TG0WDT_SYS_RST!),

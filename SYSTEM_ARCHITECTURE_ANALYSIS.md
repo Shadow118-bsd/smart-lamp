@@ -16,23 +16,24 @@ Hệ thống **Đèn Bàn Thông Minh (Smart Desk Lamp)** được thiết kế 
 │   • Action Verb Clause Splitter (Phân tách ranh giới động từ không cần từ nối)                   │
 │   • Hybrid Edge-First SLM Router:                                                                │
 │     ├── ⚡ Nhánh 1: Local Fast Path (~1ms, 0đ Token, Rule & Levenshtein Matcher)                 │
-│     └── 🧠 Nhánh 2: Local SLM Gateway (Ollama Qwen2.5-1.5B / Fallback Built-in Advisory AI)      │
+│     └── 🧠 Nhánh 2: Local SLM Gateway (Ollama qwen2.5:3b trên D:\Ollama / RTX 3060 + Fallback)   │
 │                                           │ (Mảng lệnh VoiceCommandBatch - Max 8 Actions)        │
 │                                           ▼                                                      │
 │ 🧠 TẦNG 2: ĐIỀU PHỐI TRẠNG THÁI TRUNG TÂM (MODULE 2)                                             │
-│   • Phonetic Wake Word Matcher ("Hey Shine", "Hây Xai") ──► Dual-Flow (Single-shot / Two-step)    │
-│   • Negation Guard (Loại bỏ mệnh đề chứa tiền tố phủ định "đừng", "không", "chớ")               │
-│   • State Coalescing Engine (Gom mảng lệnh thành 1 Trạng thái Nguyên tử GlobalSystemState)       │
-│   • Single Unified Speech Response (Tạo 1 câu đáp giọng nói TTS duy nhất)                        │
+│   • Phonetic Wake Word Matcher ("Đèn ơi", "Hey Shine") ──► Dual-Flow + Follow-Up 6s              │
+│   • Proactive Companion Engine (PC) & Offline Reflex Fallback (ESP32 khi mất mạng)               │
+│   • Negation Guard cục bộ từng mệnh đề ("đừng", "không", "chớ")                                  │
+│   • State Coalescing Engine (Gom nhiều vế hợp lệ thành 1 Trạng thái Nguyên tử GlobalSystemState) │
+│   • Single Unified Speech Response (Hàng đợi tuần tự TTS Cache + Buffer ID qua TCP Pull)         │
 │   • Distinct State Memory Swap (Hoán đổi 2 chiều Alt-Tab Toggle g_system_state <-> g_previous)   │
 │                                           │ (Thông số mục tiêu Power, Brightness, CCT, Mode)     │
 │                                           ▼                                                      │
-│ 🔌 TẦNG 3: ĐIỀU KHUYỂN PHẦN CỨNG & NGOẠI VI (MODULE 3)                                           │
-│   • Dual LEDC PWM Controller (Warm GPIO 10 / Cool GPIO 11, >5kHz Anti-Flicker, Gamma 2.2 Curve)  │
-│   • I2S Audio Output Driver (Loa MAX98357A BCLK:7/LRC:8/DOUT:9, 16kHz 16-bit Mono)               │
-│   • I2C Sensor Bus Drivers (BH1750 Addr 0x23 Auto-Dimming, BME280 Addr 0x76 Temp/Hum)            │
-│   • GPIO Peripherals (PIR Motion GPIO 3 Auto ON/OFF Timeout, Tactile Key GPIO 0 Interrupt)       │
-│   • NVS Flash Persistence Storage (nvs_commit lưu Brightness/CCT/Mode khôi phục khi mất điện)    │
+│ 🔌 TẦNG 3: ĐIỀU KHIỂN PHẦN CỨNG & NGOẠI VI (MODULE 3)                                            │
+│   • Dual LEDC PWM Controller (Warm GPIO 13 / Cool GPIO 1, 20kHz Anti-EMI, Gamma 2.2 Curve)       │
+│   • I2S Audio Output Driver (Loa MAX98357A BCLK:10/LRC:11/DIN:12, I2S_NUM_1, 16kHz 16-bit Mono)  │
+│   • I2C Sensor Bus Drivers (SDA:8 / SCL:9, 100kHz: BH1750 0x23, BME280 0x76/77, ToF 0x29, OLED)  │
+│   • GPIO Peripherals (PIR Motion GPIO 7, Rotary Encoder KY-040 CLK:2/DT:3/SW:43)                 │
+│   • Power & NVS Persistence (INA219 0x40..4F, Coulomb 5300mAh, NVS Change-Guard & mic_muted NVS) │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -62,7 +63,7 @@ Hệ thống **Đèn Bàn Thông Minh (Smart Desk Lamp)** được thiết kế 
     ┌──────────────────────────────────────────────┐ ┌──────────────────────────────────────────────┐
     │  NHÁNH 1: LOCAL FAST PATH                    │ │  NHÁNH 2: LOCAL SLM GATEWAY                  │
     ├──────────────────────────────────────────────┤ ├──────────────────────────────────────────────┤
-    │ • Thuật toán: Rule Match & Levenshtein       │ │ • Thuật toán: Ollama Qwen2.5-1.5B (Local)    │
+    │ • Thuật toán: Rule Match & Levenshtein       │ │ • Thuật toán: Ollama qwen2.5:3b (D:\Ollama)  │
     │ • Độ trễ: ~1 ms (Chạy trực tiếp RAM)         │ │ • Context Injection: State JSON Current/Prev │
     │ • Chi phí: 0 VNĐ (0 Token)                   │ │ • Timeout: 12.0s ➔ Graceful Fallback Tầng 3  │
     │ • Chức năng: Xử lý 95% câu lệnh ngắn         │ │   (Built-in Advisory AI nếu Ollama Offline)  │
@@ -96,13 +97,13 @@ Hệ thống **Đèn Bàn Thông Minh (Smart Desk Lamp)** được thiết kế 
   4. Phân định tham số `ParamType`: `PARAM_TYPE_ABSOLUTE` (nếu đặt độ sáng tuyệt đối như *"đặt 30%"*) và `PARAM_TYPE_RELATIVE` (nếu tăng/giảm tương đối như *"tăng 20%"*).
   5. Nếu điểm tin cậy `ratio >= 0.70` (70%), lệnh được trích xuất thành công và trả về kết quả tức thì trong **~1ms** mà không tốn Token hay cần kết nối mạng.
 
-##### 🧠 NHÁNH 2: LOCAL SLM GATEWAY (Ollama Qwen2.5-1.5B) & DỰ PHÒNG TẦNG 3
+##### 🧠 NHÁNH 2: LOCAL SLM GATEWAY (Ollama `qwen2.5:3b` trên `D:\Ollama` / RTX 3060) & DỰ PHÒNG TẦNG 3
 * **Điều kiện kích hoạt:** Kích hoạt khi văn bản chứa các từ khóa nghi vấn/tư vấn (`nên`, `gì`, `sao`, `thế nào`, `tại sao`, `tư vấn`, `giúp`...) HOẶC khi Nhánh 1 phát hiện có mệnh đề không nhận dạng được (`unrecognized_count > 0`).
 * **Thuật toán & Quy trình xử lý:**
-  1. **System Prompt Injection:** Server đóng gói Prompt kèm ngữ cảnh hệ thống dạng JSON: Trạng thái hiện tại `g_system_state` + Trạng thái lịch sử `g_previous_state`.
-  2. **Truy vấn Ollama Qwen2.5 (Local SLM on CPU):** Gửi Request tới Ollama Local Gateway (`http://localhost:11434/api/generate`) với tham số `temperature = 0.3`, `timeout = 12.0s`.
-  3. **Parse JSON Response:** Mô hình AI phân tích nhu cầu chiếu sáng không gian/thời tiết và trả về JSON chuẩn gồm mảng `actions` và câu giải thích giọng nói `speech_response`.
-  4. **Graceful Fallback Tầng 3 (Built-in Advisory AI):** Nếu dịch vụ Ollama offline (`check_ollama_online() == False`) hoặc bị Timeout 12.0s, hệ thống lập tức tự động fallback về bộ **Built-in Advisory AI** trên RAM. Bộ AI nội tại này sẽ phân tích ngữ cảnh dựa trên từ khóa môi trường ("âm u", "đọc sách", "mệt mỏi"...) để trả về đúng lệnh điều khiển và câu tư vấn Tiếng Việt mà không bao giờ bị dừng hay đơ hệ thống.
+  1. **System Prompt Injection (XML-structured):** Server đóng gói prompt dạng XML (`<persona>`, `<telemetry>`, `<pending_question>`, `<history>`, `<rules>`, `<examples>`, `<user_input>`) kèm trạng thái đèn/cảm biến thực tế và ngữ cảnh hội thoại.
+  2. **Truy vấn Ollama Local-First (RTX 3060):** Gửi Request tới Ollama Local Gateway (`http://127.0.0.1:11434/api/chat`) với model `qwen2.5:3b`, `keep_alive = "30m"`, `temperature = 0.2`, `timeout = 10.0s` (warm-up tự động khi khởi động server).
+  3. **Hội thoại nối tiếp & Tương tác chủ động:** Trả JSON chuẩn gồm `intent`, `lamp_cmd`, `suggested_cmd`, `expect_followup` (mở cửa sổ nghe nối tiếp **6 giây** không cần Wake Word), kết hợp `ProactiveCompanionEngine` trên PC có cooldown và chế độ DND (`[SET_DND:1/0]`).
+  4. **Graceful Fallback Tầng 3 (Gemini API tùy chọn / Built-in Advisory AI):** Nếu Ollama offline hoặc timeout, hệ thống fallback sang Gemini API (nếu có `.env`) rồi tới bộ **Built-in Advisory AI** + bộ lọc nhiễu trên RAM.
 
 * **Đầu ra Module 1:** Mảng đối tượng dữ liệu cấu trúc C/Python [`VoiceCommandBatch`](file:///d:/smart-lamp/components/voice/include/voice_batch.h) chứa tối đa 8 hành động (`VoiceCommand actions[8]`), độ tin cậy `total_confidence`, văn bản gốc `raw_text`, và câu phản hồi giọng nói `ai_response`.
 
@@ -148,19 +149,19 @@ Hệ thống **Đèn Bàn Thông Minh (Smart Desk Lamp)** được thiết kế 
 > **NỔI BẬT CỐT LÕI:** **Driver Điều Xung Dual LEDC PWM Anti-Flicker & Thuật Toán Phối Màu CCT / Gamma Correction** cùng hệ thống giao tiếp ngoại vi I2S Loa, Bus I2C Cảm Biến và Flash NVS.
 
 ```text
-                           ┌──► Dual LEDC PWM (LEDC Ch0/Ch1) ──► Warm (GPIO 10) / Cool (GPIO 11)
-                           ├──► I2S Output (I2S_NUM_1)      ──► Loa MAX98357A (GPIO 7,8,9)
-[GlobalSystemState] ─────  ├──► I2C Bus Master (I2C_NUM_0)   ──► BH1750 (0x23) & BME280 (0x76)
-                           ├──► GPIO Interrupts             ──► PIR Motion (GPIO 3) & Key (GPIO 0)
-                           └──► NVS Flash SPI Storage       ──► nvs_commit (Save Brightness/CCT)
+                           ┌──► Dual LEDC PWM (LEDC Ch2/Ch3) ──► Warm (GPIO 13) / Cool (GPIO 1) 20kHz
+                           ├──► I2S Output (I2S_NUM_1)       ──► Loa MAX98357A (BCLK=10, LRC=11, DIN=12)
+[GlobalSystemState] ─────  ├──► I2C Bus Master (100kHz)      ──► SDA=8, SCL=9 (ToF, BME280, BH1750, OLED, INA219)
+                           ├──► GPIO Peripherals             ──► PIR Motion (GPIO 7) & Rotary (CLK=2, DT=3, SW=43)
+                           └──► NVS Flash SPI Storage        ──► Lighting, Power, Wi-Fi & mic_muted persistence
 ```
 
 #### 1. Bộ Điều Khiển Đèn LED Dual PWM (Dual LEDC PWM Controller)
-* **Sơ đồ chân GPIO:** Kênh LED Warm (Vàng - 2400K) gắn chân **GPIO 10** (`LEDC Channel 0`); Kênh LED Cool (Trắng - 6500K) gắn chân **GPIO 11** (`LEDC Channel 1`).
+* **Sơ đồ chân GPIO:** Kênh LED Warm (Vàng - 2700K) gắn chân **GPIO 13** (`LEDC Channel 2`); Kênh LED Cool (Trắng - 6500K) gắn chân **GPIO 1** (`LEDC Channel 3`).
 * **Thuật toán Phối Màu CCT (Color Temperature Mixing Formula):**
-  Tính toán tỷ lệ phân bổ công suất giữa 2 kênh Warm và Cool dựa trên nhiệt độ màu CCT ($2400K \le \text{CCT} \le 6500K$):
-  $$\text{Ratio}_{\text{cool}} = \frac{\text{CCT} - 2400}{6500 - 2400}, \quad \text{Ratio}_{\text{warm}} = 1.0 - \text{Ratio}_{\text{cool}}$$
-* **Chống nháy mắt (Flicker-Free High Frequency):** Khai báo ngoại vi `LEDC` phần cứng của ESP32-S3 ở tần số xung cao **>5 kHz** với độ phân giải 10-bit/12-bit, đảm bảo không bị nháy hình khi quay camera.
+  Tính toán tỷ lệ phân bổ công suất giữa 2 kênh Warm và Cool dựa trên nhiệt độ màu CCT ($2700K \le \text{CCT} \le 6500K$):
+  $$\text{Ratio}_{\text{cool}} = \frac{\text{CCT} - 2700}{6500 - 2700}, \quad \text{Ratio}_{\text{warm}} = 1.0 - \text{Ratio}_{\text{cool}}$$
+* **Chống nháy mắt & chống nhiễu EMI (Flicker-Free High Frequency):** Khai báo ngoại vi `LEDC` phần cứng của ESP32-S3 ở tần số xung siêu âm **20 kHz** với độ phân giải 10-bit (`0..1023`, `PWM_MIN_DUTY = 80`), đảm bảo không nháy camera và không gây nhiễu điện từ vào micro INMP441.
 * **Đường cong hiệu chỉnh độ sáng Gamma 2.2 (Gamma Correction Curve):**
   Mắt người cảm nhận độ sáng theo dạng phi tuyến. Thuật toán áp dụng hàm Gamma 2.2 trước khi ghi Duty Cycle:
   $$\text{Duty}_{\text{warm}} = \text{Duty}_{\text{max}} \times \left(\frac{\text{Brightness}}{100}\right)^{2.2} \times \text{Ratio}_{\text{warm}}$$
@@ -168,21 +169,24 @@ Hệ thống **Đèn Bàn Thông Minh (Smart Desk Lamp)** được thiết kế 
   Giúp ánh sáng tăng/giảm dịu nhẹ, mượt mà và tự nhiên nhất cho mắt.
 
 #### 2. Giao Tiếp Loa & Phát Âm Thanh I2S (I2S Audio Output Driver)
-* **Cấu hình phần cứng I2S:** Sử dụng bộ điều khiển `I2S_NUM_1` xuất tín hiệu ra mạch khuếch đại **MAX98357A** (Chân `BCLK` - GPIO 7, `LRC` - GPIO 8, `DOUT` - GPIO 9).
-* **Xử lý RingBuffer âm thanh:** Thiết lập tần số lấy mẫu 16kHz, 16-bit Mono. Đóng gói dữ liệu phát âm báo chime Beep 1kHz (khi nhận Wake Word) và phát dữ liệu câu phản hồi TTS từ Server ra loa nội tại của đèn bàn.
+* **Cấu hình phần cứng I2S:** Sử dụng bộ điều khiển `I2S_NUM_1` xuất tín hiệu ra mạch khuếch đại **MAX98357A** (Chân `BCLK` - GPIO 10, `LRC` - GPIO 11, `DIN` - GPIO 12).
+* **Xử lý luồng âm thanh không mất gói:** Thiết lập tần số lấy mẫu 16kHz, 16-bit Mono. PC Server phát `[VOICE_PULL:16000:<bytes>:<id>]` qua UDP `12347`; ESP32 kéo dữ liệu lossless qua TCP `GET /api/tts_pcm?id=<id>` (pre-buffer `4096 byte`, hàng đợi tuần tự trên PC, giữ `lighting.update()` hoạt động khi phát loa).
 
 #### 3. Driver Bus Cảm Biến Môi Trường I2C (I2C Sensor Bus Master)
-* **Cấu hình Bus I2C:** Khai báo `I2C_NUM_0` trên chân `SDA` - GPIO 2 và `SCL` - GPIO 1 với tần số 100kHz.
-* **Cảm biến Ánh sáng BH1750 (I2C Addr `0x23`):** Định kỳ đọc cường độ ánh sáng môi trường (Lux). Cung cấp dữ liệu Lux cho thuật toán **Auto-Dimming** tự động tăng sáng khi phòng tối và hạ sáng khi phòng đủ quang năng.
-* **Cảm biến Nhiệt độ / Độ ẩm BME280 (I2C Addr `0x76`):** Dùng chung Bus I2C đọc các thông số môi trường phòng.
+* **Cấu hình Bus I2C:** Dùng chung 1 bus `Wire` trên chân `SDA` - **GPIO 8** và `SCL` - **GPIO 9** với tần số khóa cứng **100kHz**.
+* **Cảm biến Khoảng cách VL53L0X (`0x29`):** Đo tư thế ngồi chuẩn `25–65cm`, cảnh báo cúi sát `<25cm`.
+* **Cảm biến Ánh sáng BH1750 (`0x23`):** Đọc cường độ ánh sáng môi trường (Lux) cho tự bật đèn phòng tối.
+* **Cảm biến Nhiệt độ / Độ ẩm BME280 (`0x76/0x77`):** Đọc thông số môi trường phòng mỗi 1000ms.
+* **Màn hình OLED SSD1306 (`0x3C`):** Flush nguyên tử theo Page Mode (`atomic_display_flush`).
+* **Cảm biến Dòng/Áp INA219 (`0x40..0x4F`):** Quản lý pin 5300mAh, Coulomb Counter & bảo vệ UVLO.
 
-#### 4. Driver Cảm Biến Hiện Diện & Nút Bấm Vật Lý (GPIO Peripherals)
-* **Cảm biến hiện diện PIR / Radar (GPIO 3):** Đọc tín hiệu Digital Input nhận diện người dùng tại bàn. Tự động bật đèn khi người ngồi vào bàn và đếm ngược tự động tắt đèn (Auto-OFF Timeout) khi người dùng rời đi.
-* **Nút bấm vật lý (GPIO 0):** Cấu hình ngắt phần cứng (`Hardware Interrupt`) trên chân GPIO 0 có trở kéo nội (`Internal Pull-Up`), hỗ trợ bật/tắt hoặc nhấn giữ xoay núm điều chỉnh thủ công.
+#### 4. Driver Cảm Biến Hiện Diện & Núm Xoay Rotary Encoder (GPIO Peripherals)
+* **Cảm biến hiện diện PIR (GPIO 7):** Đọc tín hiệu Digital Input kết hợp ToF nhận diện người dùng tại bàn và đếm phiên học 45 phút.
+* **Rotary Encoder KY-040 (`CLK=GPIO 2`, `DT=GPIO 3`, `SW=GPIO 43`):** Ben Buxton Full-Step FSM; Single-Click bật/tắt, Double-Click mở màn QR Wi-Fi, Long-Press `1s` mở/lưu Menu, Very-Long-Press `3s` calibrate pin 100%.
 
 #### 5. Bộ Nhớ Lưu Trữ Cấu Hình NVS Flash (Non-Volatile Storage)
-* **Xử lý Ghi dữ liệu Flash:** Sử dụng các hàm API ESP-IDF `nvs_open()`, `nvs_set_blob()`, `nvs_commit()` để lưu trữ các biến `Brightness`, `CCT`, `Mode` vào phân vùng Flash SPI của ESP32-S3 ngay khi có sự thay đổi.
-* **Khôi phục khi mất điện:** Khi vừa cấp nguồn hoặc khởi động lại vi điều khiển, hàm `nvs_get_blob()` tự động đọc Flash NVS để tái lập chính xác trạng thái cài đặt cũ trước đó mà không bị lùi về mặc định.
+* **Xử lý Ghi dữ liệu Flash:** Lưu `Brightness`, `CCT`, `Mode` (kèm NVS change-guard chống ghi thừa), thông tin Wi-Fi, Coulomb Counter và trạng thái tắt mic (`mic_muted`) vào phân vùng Flash SPI của ESP32-S3.
+* **Khôi phục khi mất điện:** Khi khởi động lại vi điều khiển, tự động đọc Flash NVS để tái lập chính xác trạng thái cài đặt cũ trước đó.
 
 ---
 
@@ -193,5 +197,5 @@ Hệ thống **Đèn Bàn Thông Minh (Smart Desk Lamp)** được thiết kế 
 | **Nhiệm vụ cốt lõi** | Thu âm PCM ➔ STT ➔ Định tuyến Hybrid AI Router | Nhận mảng lệnh ➔ Gom trạng thái ➔ Alt-Tab Swap | Tiếp nhận trạng thái ➔ Điều khiển PWM/Loa/Sensors |
 | **Đầu vào (Input)** | Luồng Audio PCM từ Micro I2S INMP441 | Mảng `VoiceCommandBatch` từ Module 1 | Cấu hình nguyên tử `GlobalSystemState` |
 | **Đầu ra (Output)** | Mảng đối tượng `VoiceCommandBatch` (Max 8) | Cấu hình nguyên tử `GlobalSystemState` | LED Duty Cycle, Audio I2S, Lux Data, NVS Flash |
-| **Đột phá kỹ thuật** | **Hybrid Router: Fast Path (~1ms) + SLM Ollama** | **State Coalescing Engine & Alt-Tab Memory Swap** | **Dual LEDC PWM >5kHz, Gamma 2.2, I2S MAX98357A** |
-| **Giao thức / Phần cứng**| INMP441 I2S (GPIO 4,5,6), Gain Boost 8.0x | Algorithmic Rule Engine & Negation Guard | Dual PWM (GPIO 10,11), I2S Amp (7,8,9), I2C (1,2) |
+| **Đột phá kỹ thuật** | **Hybrid Router: Fast Path (~1ms) + Ollama `qwen2.5:3b` (`D:\Ollama`)** | **State Coalescing, Follow-Up 6s & Proactive/Offline Reflex** | **Dual LEDC PWM 20kHz, Gamma 2.2, I2S MAX98357A, TCP Pull** |
+| **Giao thức / Phần cứng**| INMP441 I2S (WS=4, SCK=5, SD=6), UDP `12345` | Algorithmic Rule Engine, Negation Guard & DND Sync | LED PWM (13, 1), I2S Amp (10, 11, 12), I2C (SDA=8, SCL=9), PIR (7), Rotary (2, 3, 43) |

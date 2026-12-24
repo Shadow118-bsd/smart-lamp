@@ -452,6 +452,184 @@ class TestPcServerInmp441Pipeline(unittest.TestCase):
         self.assertEqual(res_runon["lamp_cmd"][0], 1)
         self.assertGreaterEqual(res_runon["lamp_cmd"][1], 75)
 
+    def test_relative_percent_coalescing_local_negation_and_word_boundaries(self):
+        tel = {"lamp_power": 1, "brightness": 80, "cct": 4000, "mode": 5, "lux": 40.0, "session_sec": 600}
+
+        # 1. Relative increase/decrease % must NOT overwrite absolute brightness!
+        res_up = self.app.interpret_vietnamese_command("tăng sáng thêm 15%", tel, allow_llm=False)
+        self.assertEqual(res_up["lamp_cmd"], (1, 95, 4000, 5))
+
+        res_down = self.app.interpret_vietnamese_command("giảm sáng bớt 25%", tel, allow_llm=False)
+        self.assertEqual(res_down["lamp_cmd"], (1, 55, 4000, 5))
+
+        # Explicit absolute target still sets exact brightness
+        res_abs = self.app.interpret_vietnamese_command("tăng độ sáng lên 90%", tel, allow_llm=False)
+        self.assertEqual(res_abs["lamp_cmd"], (1, 90, 4000, 5))
+
+        # Explicit Kelvin support
+        res_kelvin = self.app.interpret_vietnamese_command("chỉnh nhiệt màu 4500K", tel, allow_llm=False)
+        self.assertEqual(res_kelvin["lamp_cmd"][2], 4500)
+
+        # 2. Local negation in 1 clause must NOT block valid 2nd clause!
+        tel50 = dict(tel, brightness=50)
+        res_neg_plus = self.app.interpret_vietnamese_command("đừng tắt đèn, tăng sáng thêm 20%", tel50, allow_llm=False)
+        self.assertEqual(res_neg_plus["lamp_cmd"], (1, 70, 4000, 5))
+
+        # 3. Sequential multi-clause State Coalescing keeps all valid clauses
+        tel_off = dict(tel, lamp_power=0, brightness=0)
+        res_seq = self.app.interpret_vietnamese_command("bật đèn, sau đó chuyển sang chế độ học bài", tel_off, allow_llm=False)
+        self.assertEqual(res_seq["lamp_cmd"], (1, 80, 5000, 0))
+
+        # 4. Word-boundary guard prevents false positives ("nổi bật", "viết tắt")
+        res_fp1 = self.app.interpret_vietnamese_command("câu này rất nổi bật", tel, allow_llm=False)
+        self.assertIsNone(res_fp1["lamp_cmd"])
+        res_fp2 = self.app.interpret_vietnamese_command("từ này viết tắt sao", tel, allow_llm=False)
+        self.assertIsNone(res_fp2["lamp_cmd"])
+
+        # 5. Advisory question routes to advisory/AI instead of blindly firing preset
+        res_adv = self.app.interpret_vietnamese_command("đọc sách buổi tối nên để đèn mấy phần trăm", tel, allow_llm=False)
+        self.assertIsNone(res_adv["lamp_cmd"])
+        self.assertTrue(res_adv.get("expect_followup"))
+        self.assertEqual(res_adv.get("suggested_cmd"), (1, 70, 4000, 1))
+
+    def test_tts_normalizer_chunking_and_pure_python_scaling(self):
+        # 1. Speech normalizer converts 5000K, °C, %, USB-C, markdown cleanly
+        norm = self.app.normalize_text_for_tts("**Đã bật** mức 80% ánh sáng 5000K, 28°C, nguồn USB-C.")
+        self.assertIn("80 phần trăm", norm)
+        self.assertIn("5000 kelvin", norm)
+        self.assertIn("độ C", norm)
+        self.assertIn("U S B C", norm)
+        self.assertNotIn("**", norm)
+
+        # 2. Google TTS chunker never splits mid-word
+        long_txt = "Đây là một câu tiếng Việt rất dài " * 12
+        chunks = self.app._split_tts_chunks(long_txt, max_len=120)
+        self.assertGreaterEqual(len(chunks), 3)
+        for ch in chunks:
+            self.assertLessEqual(len(ch), 120)
+        self.assertEqual(" ".join(chunks), re.sub(r"\s+", " ", long_txt.strip()))
+
+        # 3. Pure-Python fallback safely scales full-scale PCM down to ~0.28 ceiling
+        full_scale = struct.pack("<800h", *([30000, -30000] * 400))
+        scaled = self.app._scale_and_fade_pcm_pure_python(full_scale, target_ratio=0.28)
+        out_samples = struct.unpack(f"<{len(scaled)//2}h", scaled)
+        self.assertLessEqual(max(abs(s) for s in out_samples), 9500)
+        self.assertGreater(max(abs(s) for s in out_samples), 7000)
+
+    def test_two_way_pending_question_dnd_and_proactive_companion(self):
+        tel = {
+            "lamp_power": 0,
+            "brightness": 0,
+            "cct": 4000,
+            "mode": 0,
+            "lux": 20.0,
+            "distance_cm": 40.0,
+            "temperature": 27.0,
+            "humidity": 55.0,
+            "presence": True,
+            "session_sec": 0,
+            "overdue": False,
+        }
+
+        # 1. Confirming a pending proactive question executes suggested_cmd
+        pending = {"question": "Bật chế độ Học Tập không?", "suggested_cmd": (1, 80, 5000, 0)}
+        res_yes = self.app.interpret_vietnamese_command("ừ bật đi", tel, context={"pending_question": pending}, allow_llm=False)
+        self.assertEqual(res_yes["lamp_cmd"], (1, 80, 5000, 0))
+        self.assertTrue(res_yes.get("clear_pending"))
+
+        res_no = self.app.interpret_vietnamese_command("thôi không cần", tel, context={"pending_question": pending}, allow_llm=False)
+        self.assertIsNone(res_no["lamp_cmd"])
+        self.assertTrue(res_no.get("clear_pending"))
+
+        # 2. Focus DND mode command sets dnd_minutes=45
+        res_dnd = self.app.interpret_vietnamese_command("tập trung học đừng làm phiền", tel, allow_llm=False)
+        self.assertEqual(res_dnd.get("dnd_minutes"), 45)
+
+        # 3. ProactiveCompanionEngine: arrival after >=60s absence in dark room offers Study Mode
+        eng = self.app.ProactiveCompanionEngine()
+        tel_absent = dict(tel, presence=False)
+        self.assertIsNone(eng.evaluate(tel_absent, now=1000.0, is_connected=True, dnd_until=0.0, busy=False))
+        ev_arrive = eng.evaluate(tel, now=1070.0, is_connected=True, dnd_until=0.0, busy=False)
+        self.assertIsNotNone(ev_arrive)
+        self.assertEqual(ev_arrive["suggested_cmd"], (1, 80, 5000, 0))
+        self.assertTrue(ev_arrive["open_followup"])
+
+        # DND suppresses proactive nudges cleanly
+        tel_hunch = dict(tel, distance_cm=15.0)
+        self.assertIsNone(eng.evaluate(tel_hunch, now=1100.0, is_connected=True, dnd_until=2000.0, busy=False))
+
+        # Sustained hunching >=12s triggers spoken nudge (with 4-min cooldown)
+        self.assertIsNone(eng.evaluate(tel_hunch, now=2100.0, is_connected=True, dnd_until=0.0, busy=False))
+        ev_hunch = eng.evaluate(tel_hunch, now=2115.0, is_connected=True, dnd_until=0.0, busy=False)
+        self.assertIsNotNone(ev_hunch)
+        self.assertIn("cúi", ev_hunch["reply"])
+        # Cooldown prevents spam 30s later
+        self.assertIsNone(eng.evaluate(tel_hunch, now=2145.0, is_connected=True, dnd_until=0.0, busy=False))
+
+        # Overdue 45m triggers interactive rest question with Relax Mode suggestion
+        tel_over = dict(tel, distance_cm=40.0, session_sec=2760, overdue=True)
+        ev_over = eng.evaluate(tel_over, now=3000.0, is_connected=True, dnd_until=0.0, busy=False)
+        self.assertIsNotNone(ev_over)
+        self.assertEqual(ev_over["suggested_cmd"], (1, 35, 3000, 3))
+        self.assertTrue(ev_over["open_followup"])
+
+    def test_cross_module_conflict_fixes_level_b(self):
+        # Fix #6: classify_posture aligns with OLED/Voice 25-65cm standard
+        self.assertIn("chuẩn", self.app.classify_posture(55.0).lower())
+        self.assertIn("65-100", self.app.classify_posture(80.0))
+        self.assertIn("rời bàn", self.app.classify_posture(110.0).lower())
+
+        # Fix #2: PC Server sends lamp commands exclusively on UDP 12347 (no duplicate 12346 send)
+        m_send = re.search(r"def send_lamp_command\(.*?\n(?=    def )", self.app_src, re.S)
+        self.assertIsNotNone(m_send)
+        self.assertIn("UDP_SPEAKER_PORT", m_send.group(0))
+        self.assertNotIn("UDP_DISCOVERY_PORT", m_send.group(0))
+
+        # Fix #4: Sequential speaker queue & ID-tagged TCP pull
+        self.assertIn("g_speaker_queue", self.app_src)
+        self.assertIn("def speaker_dispatch_worker(", self.app_src)
+        self.assertIn("[VOICE_PULL:{AUDIO_SAMPLE_RATE}:{total_bytes}:{tts_id}]", self.app_src)
+
+        audio_h = read_file("src/audio/audio_subsystem.h")
+        self.assertIn("GET /api/tts_pcm?id=%u", audio_h)
+        self.assertIn("lighting.update();", audio_h)
+
+        # Fix #1 & #3: LAMP_STATE sync, [SET_DND:] handler & online/offline reflex separation
+        main_cpp = read_file("src/main.cpp")
+        self.assertIn('\\"type\\":\\"LAMP_STATE\\"', main_cpp)
+        self.assertIn("[SET_DND:", main_cpp)
+        self.assertIn("load_mic_mute_from_nvs()", main_cpp)
+        self.assertIn("g_udp_backoff_until_ms", main_cpp)
+        self.assertIn("s_last_udp_sensor_ms", main_cpp)
+        self.assertIn("g_udp_backoff_until_ms", audio_h)
+
+        reflex_h = read_file("src/core/offline_reflex.h")
+        self.assertIn("void setDndMode(", reflex_h)
+        self.assertIn("!m_dnd_active && m_is_offline", reflex_h)
+
+        # Fix #2 (ESP32 side): NVS change-guard in lighting_manager.h
+        lighting_h = read_file("src/lighting_manager.h")
+        self.assertIn("m_nvs_saved_mode", lighting_h)
+        self.assertIn("m_nvs_saved_cct", lighting_h)
+        self.assertIn("m_nvs_saved_br", lighting_h)
+
+        # Fix #5 + mic_muted NVS persistence in embedded_web_server.h
+        web_h = read_file("src/embedded_web_server.h")
+        self.assertIn("load_mic_mute_from_nvs", web_h)
+        self.assertIn("save_mic_mute_to_nvs", web_h)
+        self.assertIn("lighting.getCct()", web_h)
+        self.assertNotIn("int pwr = -1;", web_h)
+
+        # Fix #7: Power discharge counter threshold matches real full-board idle draw
+        power_h = read_file("src/power_manager.h")
+        self.assertIn("current_mag >= 240.0f", power_h)
+
+        # ENOMEM / SoftAP congestion guards in mic_stream_task
+        self.assertIn("noise_mae_ema", audio_h)
+        self.assertIn("udp_backoff_until_ms", audio_h)
+        self.assertIn("softap_busy", audio_h)
+        self.assertIn("softAPgetStationNum()", audio_h)
+
 
 if __name__ == "__main__":
     unittest.main()

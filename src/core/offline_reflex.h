@@ -25,6 +25,7 @@ class OfflineReflexEngine {
 public:
     OfflineReflexEngine()
         : m_is_offline(false),
+          m_dnd_active(false),
           m_last_hunch_alert_ms(0),
           m_hunch_start_ms(0),
           m_last_overdue_alert_ms(0),
@@ -54,6 +55,15 @@ public:
         return m_is_offline;
     }
 
+    void setDndMode(bool enabled) {
+        m_dnd_active = enabled;
+        Serial.printf("[OFFLINE_REFLEX] Focus DND mode: %s\n", enabled ? "ON" : "OFF");
+    }
+
+    bool isDndMode() const {
+        return m_dnd_active;
+    }
+
     bool isWifiErrorAnnounced() const {
         return m_wifi_err_announced;
     }
@@ -73,7 +83,9 @@ public:
         updateWifiDisconnectAlert(now, wifi_down, suppress_wifi_alert);
 
         // 2. REFLEX #1: Ergonomic Posture Hunching Alert (<25cm for >3 seconds)
-        if (sensors.isTofOnline() && sensors.isPresence()) {
+        //    Only chime locally when PC Server is offline (when Online, PC ProactiveCompanionEngine speaks cleanly)
+        //    and respect Focus/DND mode.
+        if (!m_dnd_active && m_is_offline && sensors.isTofOnline() && sensors.isPresence()) {
             float dist = sensors.getDistanceCm();
             if (dist < 25.0f && dist >= 1.0f) {
                 if (m_hunch_start_ms == 0) {
@@ -93,7 +105,8 @@ public:
         }
 
         // 3. REFLEX #2: Ergonomic Study Overdue Alert (>45 minutes cumulative study)
-        if (sensors.isPresence() && sensors.isOverdue()) {
+        //    Only chime locally when PC Server is offline & DND is off (avoids speaker collision with PC voice prompt)
+        if (!m_dnd_active && m_is_offline && sensors.isPresence() && sensors.isOverdue()) {
             if (m_last_overdue_alert_ms == 0 || now - m_last_overdue_alert_ms >= 120000) { // Remind every 2 minutes
                 m_last_overdue_alert_ms = now;
                 triggerOverdueAlert();
@@ -186,6 +199,7 @@ private:
     }
 
     bool m_is_offline;
+    bool m_dnd_active;
     unsigned long m_last_hunch_alert_ms;
     unsigned long m_hunch_start_ms;
     unsigned long m_last_overdue_alert_ms;

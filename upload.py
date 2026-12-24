@@ -19,9 +19,36 @@ if sys.platform == 'win32':
         pass
 
 PORT = "COM3"
-ESPTOOL_PY = r"C:\Users\buith\.platformio\packages\tool-esptoolpy\esptool.py"
-BUILD_DIR = r"C:\tmp_pio_smart_lamp\build\esp32-s3-devkitm-1"
-BOOT_APP0 = r"C:\Users\buith\.platformio\packages\framework-arduinoespressif32\tools\partitions\boot_app0.bin"
+
+
+def resolve_pio_paths():
+    """Tự động tìm thư mục PlatformIO Core & build_dir từ biến môi trường / ổ D / home."""
+    candidates = [
+        os.environ.get("PLATFORMIO_CORE_DIR", ""),
+        r"D:\PlatformIO",
+        os.path.join(os.path.expanduser("~"), ".platformio"),
+    ]
+    core_dir = next((c for c in candidates if c and os.path.isdir(c)), r"D:\PlatformIO")
+    esptool_py = os.path.join(core_dir, "packages", "tool-esptoolpy", "esptool.py")
+    boot_app0 = os.path.join(
+        core_dir, "packages", "framework-arduinoespressif32", "tools", "partitions", "boot_app0.bin"
+    )
+    build_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pio", "build")
+    pio_ini = os.path.join(os.path.dirname(os.path.abspath(__file__)), "platformio.ini")
+    if os.path.exists(pio_ini):
+        with open(pio_ini, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                s = line.strip()
+                if s.lower().startswith("build_dir"):
+                    parts = s.split("=", 1)
+                    if len(parts) == 2 and parts[1].strip():
+                        build_root = parts[1].strip()
+                        break
+    build_dir = os.path.join(build_root, "esp32-s3-devkitm-1")
+    return esptool_py, build_dir, boot_app0
+
+
+ESPTOOL_PY, BUILD_DIR, BOOT_APP0 = resolve_pio_paths()
 
 
 def detect_esp32_port(default_port=PORT):
@@ -44,7 +71,7 @@ def build_flash_cmd(port, before_mode, bootloader, partitions, firmware):
         "--baud", "460800",
         "--connect-attempts", "3",
         "--before", before_mode,
-        "--after", "watchdog_reset",
+        "--after", "hard_reset",
         "write_flash", "-z",
         "--flash_mode", "dio",
         "--flash_freq", "80m",

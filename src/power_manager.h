@@ -421,8 +421,8 @@ private:
             float discharge_mah = (battery_draw_ma * delta_sec) / 3600.0f;
             m_rem_mah -= discharge_mah;
 
-            // CHỈ ĐẾM THỜI GIAN VÀ DUNG LƯỢNG TEST KHI ĐÈN THỰC SỰ BẬT SÁNG (|I| >= 20mA)
-            if (current_mag >= 20.0f) {
+            // CHỈ ĐẾM THỜI GIAN VÀ DUNG LƯỢNG TEST KHI ĐÈN THỰC SỰ BẬT SÁNG (tải nền toàn mạch ~155mA -> ngưỡng >= 240mA)
+            if (current_mag >= 240.0f) {
                 m_used_mah += discharge_mah;
                 m_discharge_sec += delta_sec;
             }

@@ -90,6 +90,9 @@ public:
           m_btn_long_fired(false),
           m_btn_vlong_fired(false),
           m_btn_last_change(0),
+          m_nvs_saved_mode(-1),
+          m_nvs_saved_cct(-1),
+          m_nvs_saved_br(-1),
           m_qr_active(false),
           m_qr_started_ms(0),
           m_pending_single_click(false),
@@ -312,21 +315,30 @@ public:
         m_mode = constrain(m_mode, 0, MODE_COUNT - 1);
         m_cct = constrain(m_cct, 2700, 6500);
         m_saved_brightness = constrain(m_saved_brightness, 1, 100);
+        m_nvs_saved_mode = m_mode;
+        m_nvs_saved_cct = m_cct;
+        m_nvs_saved_br = m_saved_brightness;
         m_prefs.end();
     }
 
     void saveToNvs() {
+        int br_to_save = (m_brightness > 0) ? m_brightness : m_saved_brightness;
+        // NVS change-guard: skip redundant SPI Flash writes when state is unchanged
+        if (m_mode == m_nvs_saved_mode && m_cct == m_nvs_saved_cct && br_to_save == m_nvs_saved_br) {
+            return;
+        }
         m_prefs.begin("smart_lamp", false);
         m_prefs.putInt("mode", m_mode);
         m_prefs.putInt("cct", m_cct);
-        if (m_brightness > 0) {
-            m_prefs.putInt("brightness", m_brightness);
-        } else if (m_saved_brightness > 0) {
-            m_prefs.putInt("brightness", m_saved_brightness);
+        if (br_to_save > 0) {
+            m_prefs.putInt("brightness", br_to_save);
         }
         m_prefs.end();
+        m_nvs_saved_mode = m_mode;
+        m_nvs_saved_cct = m_cct;
+        m_nvs_saved_br = br_to_save;
         Serial.printf("[LIGHTING NVS] Committed: Mode=%d, CCT=%dK, Br=%d%%\n",
-                      m_mode, m_cct, (m_brightness > 0) ? m_brightness : m_saved_brightness);
+                      m_mode, m_cct, br_to_save);
     }
 
     // Public Getters for OLED & Coordinator integration
@@ -391,6 +403,9 @@ private:
     bool m_btn_is_down;
     bool m_btn_long_fired;
     unsigned long m_btn_last_change;
+    int m_nvs_saved_mode;
+    int m_nvs_saved_cct;
+    int m_nvs_saved_br;
 
     // On-Demand Wi-Fi QR Screen & Double-Click State
     bool m_qr_active;

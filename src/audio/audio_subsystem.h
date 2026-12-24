@@ -27,6 +27,8 @@ extern IPAddress g_server_ip;
 extern WiFiUDP udp_audio;
 extern WiFiUDP udp_speaker;
 extern volatile bool g_udp_ready;
+extern volatile unsigned long g_udp_backoff_until_ms;
+extern LightingManager lighting;
 
 extern bool g_speaker_online;
 extern bool g_mic_online;
@@ -231,6 +233,7 @@ inline void mic_stream_task(void* pvParameters) {
     int16_t notch_delay2 = 0;
     int16_t notch_delay3 = 0;
     unsigned long voice_hangover_until_ms = 0;
+    uint32_t noise_mae_ema = 120; // Adaptive noise-floor tracker prevents constant 31 pkt/s UDP flood in noisy rooms
 
     while (1) {
         if (!g_mic_online || s_mic_diag_busy) {
@@ -330,12 +333,16 @@ inline void mic_stream_task(void* pvParameters) {
 
             g_mic_last_peak = max_peak;
 
-            // Multi-sample Acoustic VAD
+            // Adaptive Acoustic VAD (resists steady room/fan noise while catching normal speech cleanly)
             uint32_t mae = (frames > 0) ? (sum_abs / frames) : 0;
             g_mic_last_mae = (uint16_t)min((uint32_t)65535, mae);
-            bool is_voice_frame = (max_peak >= 320 && mae >= 45 && count_above_thresh >= 8);
+            uint32_t dyn_mae_thresh = max((uint32_t)90, (noise_mae_ema * 19) / 10);
+            int16_t dyn_peak_thresh = (int16_t)min((uint32_t)4000, max((uint32_t)650, dyn_mae_thresh * 4));
+            bool is_voice_frame = (max_peak >= dyn_peak_thresh && mae >= dyn_mae_thresh && count_above_thresh >= 12);
             if (is_voice_frame) {
                 voice_hangover_until_ms = now + 1800; // Hold open for 1.8s
+            } else {
+                noise_mae_ema = constrain((noise_mae_ema * 31 + mae) / 32, (uint32_t)40, (uint32_t)450);
             }
             g_mic_voice_active = (now < voice_hangover_until_ms);
 
@@ -349,17 +356,21 @@ inline void mic_stream_task(void* pvParameters) {
                 bool should_send_audio = false;
                 if (now < voice_hangover_until_ms) {
                     should_send_audio = true;
-                } else if (now - last_idle_audio_ms >= 500) {
+                } else if (now - last_idle_audio_ms >= 2000) {
                     last_idle_audio_ms = now;
                     should_send_audio = true;
                 }
 
-                if (should_send_audio && WiFi.status() == WL_CONNECTED && g_udp_ready && g_server_ip != IPAddress(0, 0, 0, 0)) {
+                // Pause UDP audio when a phone is using SoftAP QR setup (keeps DHCP/Captive Portal fast)
+                // and back off 400ms on shared LwIP ENOMEM so [SHINE_ACK] & telemetry are never starved!
+                bool softap_busy = (WiFi.softAPgetStationNum() > 0) || lighting.isQrScreenActive();
+                if (should_send_audio && !softap_busy && now >= g_udp_backoff_until_ms &&
+                    WiFi.status() == WL_CONNECTED && g_udp_ready && g_server_ip != IPAddress(0, 0, 0, 0)) {
                     IPAddress target = g_server_ip;
                     udp_audio.beginPacket(target, UDP_AUDIO_PORT);
                     udp_audio.write((const uint8_t*)tx_buffer, tx_count * 2);
                     if (!udp_audio.endPacket()) {
-                        vTaskDelay(pdMS_TO_TICKS(15));
+                        g_udp_backoff_until_ms = now + 400; // Drain LwIP TX pool cleanly after ENOMEM (errno 12)
                     }
                 }
                 tx_count = 0;
@@ -602,7 +613,7 @@ inline void stream_audio_from_udp(uint32_t total_bytes) {
 }
 
 // Lossless TCP HTTP pull for PC-synthesized Vietnamese replies (100% immune to LwIP 6-packet UDP drops)
-inline void stream_audio_from_http_tcp(uint32_t total_bytes) {
+inline void stream_audio_from_http_tcp(uint32_t total_bytes, uint32_t tts_id = 0) {
     if (!g_speaker_online || total_bytes < 4 || g_server_ip == IPAddress(0, 0, 0, 0)) return;
 
     WiFiClient client;
@@ -612,7 +623,13 @@ inline void stream_audio_from_http_tcp(uint32_t total_bytes) {
         return;
     }
 
-    client.printf("GET /api/tts_pcm HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", g_server_ip.toString().c_str());
+    if (tts_id > 0) {
+        client.printf("GET /api/tts_pcm?id=%u HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n",
+                      (unsigned int)tts_id, g_server_ip.toString().c_str());
+    } else {
+        client.printf("GET /api/tts_pcm HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n",
+                      g_server_ip.toString().c_str());
+    }
 
     // Wait for end of HTTP headers (\r\n\r\n)
     unsigned long hdr_start = millis();
@@ -628,6 +645,7 @@ inline void stream_audio_from_http_tcp(uint32_t total_bytes) {
                 match = (c == '\r') ? 1 : 0;
             }
         } else {
+            lighting.update(); // Keep rotary knob responsive while waiting for HTTP headers
             vTaskDelay(1);
         }
     }
@@ -680,6 +698,7 @@ inline void stream_audio_from_http_tcp(uint32_t total_bytes) {
             }
         } else {
             if (!client.connected()) break;
+            lighting.update(); // Keep rotary knob responsive during TTS playback
             vTaskDelay(1);
         }
     }
