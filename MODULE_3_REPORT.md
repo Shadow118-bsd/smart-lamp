@@ -493,3 +493,55 @@ Trong quá trình đưa phân hệ quản lý nguồn pin vào lắp ráp và ch
 | **TC-09** | Độ ổn định hoạt động liên tục | Người dùng xác nhận hoạt động ổn định | **PASS** |
 
 - **Trạng thái Git hiện tại:** Đã merge cục bộ `test-merge-khoi` (`e50e397`, gồm `origin/Khôi 5fde7fa` + fix Timer Polling `500 µs` từ `a278cc2`) vào nhánh **`Huy`**, đã xóa nhánh nháp `test-merge-khoi` và commit báo cáo cục bộ. **Chưa `git push`.**
+
+---
+
+## 10. Cập nhật ngày 25/12/2026: Chẩn Đoán Nguồn Điện & Ổn Định Hóa Thuật Toán % Pin (`src/power_manager.h`)
+
+### 10.1. Bối cảnh & chẩn đoán thực tế trên phần cứng (`COM4`)
+- **Kết quả test 7 kịch bản nhận diện nguồn ban đầu (người dùng tự kiểm tra trên đèn thật):**
+  - 6/7 trường hợp nhận diện đúng: tắt pin + cắm ESP32 (`DIRECT_DC`), tắt pin + cắm mạch sạc (`CHARGING`), chạy pin (trống), chạy pin + cắm mạch sạc (`CHARGING`, nhưng `% pin` bị kéo từ `100% → 5%`), rút sạc về chạy pin (nhận đúng nhưng kẹt `5%`), vẫn cắm ESP32 + tắt pin (`DIRECT_DC`, vẫn hiện `5%`).
+  - **Case #6 (bật pin + cắm ESP32):** không nhận diện được `DIRECT_DC` và lâu lâu nháy tia sét `⚡` (`CHARGING`). Kiểm tra USB trên Windows phát hiện thiết bị báo lỗi **`Unknown USB Device (Device Descriptor Request Failed)`** (`USB\VID_0000&PID_0002`), khiến gói SOF ngừng gửi và `HWCDC::isPlugged()` (`HWCDC.cpp`) trả về `false`. *(Theo quyết định của người dùng, phần tinh chỉnh nhận diện tình trạng nguồn tạm gác sang đợt kế tiếp để ưu tiên xử lý dứt điểm `% pin` trước.)*
+- **Số liệu thực tế đọc qua `COM4` (khi `tắt pin -> cắm ESP32 -> bật lại pin`):**
+  - `voltage_v = 4.97–4.98 V`, `current_ma = 0.0–0.4 mA`, `power_source = DIRECT_DC`, `percent = 5%`, `rem_mah = 250`.
+
+### 10.2. Năm nguyên nhân gốc khiến `% pin` nhảy loạn trong `src/power_manager.h`
+1. **Neo áp đáy không có debounce & đè vùng điện áp sạc (`4.00V – 4.30V`):** Cắm dây sạc ở mẫu đầu (`0.5s`), `m_low_v_charge_count` mới lên `1` (`is_charging_module` vẫn `false`) nên rơi vào nhánh `POWER_SRC_BATTERY` và chém thẳng `100% → 5%`, rồi ghi cứng `5%` vào Flash NVS.
+2. **"Lò xo nhảy vọt lên 100%" sai bản chất:** Đoạn `(m_state.source == POWER_SRC_MAINS || m_rem_mah <= 0.02f * BATTERY_NOMINAL_MAH) && V >= 4.55f && current_mag < 260mA` làm rút sạc sớm hoặc lỗi áp thoáng `0%` nhảy ngược lên `100%`, còn mức `5%` (`> 2%`) lại bị kẹt vĩnh viễn.
+3. **Thiếu I2C Glitch Guard trong `readSensorsRaw()`:** Một mẫu lỗi đọc I2C trả `0.0V` kéo bộ lọc EMA tụt dưới `4.10V` và chém pin về `0%`.
+4. **Đánh giá ngay trong `begin()` / reconnect:** Gọi `evaluateState(0.5f)` bằng 1 mẫu thô lúc loa/Wi-Fi khởi động gây sụt áp rail.
+5. **Thiếu tính đơn điệu (Monotonicity) & vùng đệm chuyển nguồn:** Chưa khóa thay đổi Neo áp đáy trong pha khởi động và chuyển trạng thái `MAINS ↔ BATTERY ↔ DIRECT_DC`.
+
+### 10.3. Chi tiết mã nguồn đã sửa (`src/power_manager.h` & `tests/test_power_module3.py`)
+| File | Thay đổi chính | Mục tiêu |
+| :--- | :--- | :--- |
+| [`src/power_manager.h`](file:///c:/Users/tiger/Documents/smart-lamp/src/power_manager.h) (`+158/-70` hunk, `210` dòng diff) | - Thêm hằng bảo vệ: `V_VALID_MIN = 2.50f`, `V_VALID_MAX = 6.50f`, `BOOT_GRACE_MS = 5000`, `SOURCE_TRANSITION_GRACE_MS = 5000`, `ANCHOR_20_SAMPLES = 30` (15s), `ANCHOR_5_SAMPLES = 30` (15s), `ANCHOR_0_SAMPLES = 12` (6s).<br/>- Thêm state: `m_boot_ms`, `m_source_changed_ms`, `m_anchor_20_count`, `m_anchor_5_count`, `m_anchor_0_count` và hàm `resetAnchorCounters()`.<br/>- Đổi `readSensorsRaw()` trả về `bool`, kiểm tra `isfinite` và dải `[2.50V, 6.50V]`; trong `update()` bỏ qua EMA/`evaluateState`/NVS nếu mẫu lỗi và khởi tạo EMA thẳng nếu `m_v_filtered < V_VALID_MIN`.<br/>- Trong `begin()` và reconnect: đặt grace timer, gọi `resetAnchorCounters()`, chạy `evaluateState(0.0f)`.<br/>- Gỡ bỏ hoàn toàn khối tự ép `m_rem_mah = BATTERY_NOMINAL_MAH` (lò xo nhảy `100%`).<br/>- Neo áp đáy chỉ chạy khi `!in_grace && !charge_zone && delta_sec > 0.0f` (`charge_zone = low_v_charge_candidate || m_low_v_charge_count > 0`) với bộ đếm liên tục riêng cho `0%` (`6s`), `5%` (`15s`), `20%` (`15s`).<br/>- Giữ nguyên guard nhóm (`V_THRESH_MODULE_CHARGE = 4.48f`, `bus_voltage_v <= 4.25f` thêm guard `!in_grace && !charge_zone`).<br/>- `saveStateToNVS()` bỏ qua ghi không cưỡng bức trong `BOOT_GRACE_MS`; `calibrateFull()` gọi `resetAnchorCounters()`. | Loại bỏ hoàn toàn hiện tượng tụt oan `100% → 5%`, nhảy vọt `100%`, kẹt `5%` và nhiễu I2C `0.0V`; bảo toàn tính đơn điệu `% pin`. |
+| [`tests/test_power_module3.py`](file:///c:/Users/tiger/Documents/smart-lamp/tests/test_power_module3.py) (`+312` dòng) | - Giữ nguyên 3 unit test cũ.<br/>- Bổ sung mô hình mô phỏng `PowerBatteryStabilitySim` và 7 test hồi quy: `test_plug_charger_dip_never_drops_100_to_5`, `test_unplug_charger_early_never_jumps_to_100`, `test_i2c_zero_volt_glitch_ignored`, `test_boot_grace_and_brief_load_droop_never_chop_soc`, `test_genuine_sustained_depleted_battery_triggers_anchor_and_uvlo`, `test_monotonicity_across_modes`, `test_source_code_regression_guards`. | Khóa hồi quy toàn bộ logic ổn định `% pin` và kiểm tra source guard tự động. |
+
+*(Không chỉnh sửa bất kỳ file khóa cứng nào: `src/sensors_manager.h`, `src/ui/oled_dashboard.h`, `src/main.cpp`, `src/lighting_manager.h`, `backup_firmware_cu.bin`.)*
+
+### 10.4. Kết quả kiểm chứng 3 Gate, nạp firmware (`COM4`) & nghiệm thu thực tế
+- **Gate 1 — `python tests/run_all_tests.py`:** **158/158 PASSED (100.0%)** *(Suite 6 `test_power_module3`: **10/10 PASS**)*.
+- **Gate 2 — Biên dịch & Ngân sách bộ nhớ (`C:\Users\tiger\.platformio\penv\Scripts\platformio.exe run`):**
+  - Kết quả: **`[SUCCESS]`** (`208.75s`) → `C:\tmp_pio_smart_lamp\build\esp32-s3-devkitm-1\firmware.bin` (`1,219,216 B`).
+  - PlatformIO report: RAM `32.8%` (`107,460 / 327,680 B`), Flash `58.1%` (`1,218,849 / 2,097,152 B`).
+  - `python -m unittest tests/test_esp32_memory_budget.py -v`: **7/7 OK** — Flash `1,219,216 / 2,097,152 B` (`58.1%`, `< 85%`), Static DRAM `161,556 / 327,680 B` (`49.3%`, `< 60%`, ước tính dư `162.2 KB` cho Heap/Wi-Fi).
+- **Nạp firmware & xác minh độc lập trên `COM4` (`VID:PID=303A:1001`, MAC `28:84:85:6d:b9:fc`):**
+  - `write_flash -z` (`115200` baud, `dio`, `40m`, `4MB`, `0x10000`): lượt 1 dừng ở `31%` (`The chip stopped responding`); lượt 2 thành công ghi `1,219,216 B` (`757,440 B` nén) trong `6.5s` (`1504.6 kbit/s`) → **`Hash of data verified`**.
+  - `verify_flash`: hai lượt đầu với `--before no_reset` gặp lỗi giao tiếp trên stub đang chạy (`Packet content transfer stopped (received 790 bytes)` / `No serial data received`); lượt dùng `--before default_reset --after watchdog_reset` thành công → **`-- verify OK (digest matched)`** → `Hard resetting with a watchdog...`.
+- **Gate 3 — `python tests/verify_hardware_post_flash.py --port COM4`:** **6/6 PASS** (`32` gói telemetry, `0` lỗi crash/I2C; VL53L0X `4.2 cm`; BME280 `31.2°C / 66.3% / 1010.7 hPa`; PIR OK; INA219 `ONLINE (DIRECT_DC): 4.97V, 0.3mA, 5%` giữ đúng NVS cũ; OLED `3/3` frame sạch `16.8%–17.1%`, `bar=96px`).
+- **Nghiệm thu thực tế % pin (sau 1 lần nhấn giữ núm xoay 3s đồng bộ xóa mốc `5%` cũ trong NVS):** **5/5 PASS**:
+  - `BAT-01` (Khởi động ổn định): **PASS**
+  - `BAT-02` (Cắm mạch sạc không tụt `5%`): **PASS**
+  - `BAT-03` (Rút sạc sớm không vọt `100%` / không kẹt `5%`): **PASS**
+  - `BAT-04` (Bật LED 100% trong 5–10s không chém đột ngột `% pin`): **PASS**
+  - `BAT-05` (`DIRECT_DC` đóng băng `% pin`): **PASS**
+
+### 10.5. Ghi nhận hiện tượng phần cứng ngoài phạm vi firmware
+- Khi chạy bằng **Pin**, người dùng quan sát thấy độ sáng LED không ổn định / rung nhẹ ở mọi mức từ `25%` đến `100%`, trong khi cắm **nguồn trực tiếp** hoàn toàn đứng im ở `100%`.
+- **Kết luận:** **Không phải lỗi code/PWM (`20 kHz`)**, mà là gợn áp / sụt áp do xung tải Wi-Fi trên mạch tăng áp Boost `3.7V → 5V` (hoặc trở tiếp xúc công tắc/dây nguồn nhánh pin).
+- **Khuyến nghị phần cứng:** Bổ sung tụ hóa lọc nguồn **`470µF–1000µF` (10V/16V)** trực tiếp vào cặp `5V–GND` cấp cho dải LED và kiểm tra độ chắc của dây/công tắc nhánh pin.
+
+### 10.6. Trạng thái Git hiện tại
+- Thay đổi cục bộ chưa commit/push: `src/power_manager.h`, `tests/test_power_module3.py`, `MODULE_3_REPORT.md`, `REPORT25-11-26.md`.
+- Tuân thủ nghiêm ngặt quy tắc **Không `git commit` / Không `git push`** khi chưa có lệnh trực tiếp.
