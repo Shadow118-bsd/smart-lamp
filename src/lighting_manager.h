@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include <Preferences.h>
+#include <soc/gpio_reg.h>
 
 /* ======================================================================================
  *   SMART DESK LAMP — MODULE 3: DEVICE / LIGHTING & POWER CONTROLLER
@@ -47,6 +48,10 @@ public:
     static const uint8_t PIN_ROTARY_CLK = 2;  // KY-040 CLK
     static const uint8_t PIN_ROTARY_DT  = 3;  // KY-040 DT
     static const uint8_t PIN_ROTARY_SW  = 43; // KY-040 SW (TX pin on ESP32-S3 SuperMini)
+
+    // Hardware Timer Polling Configuration for Rotary Encoder (2 kHz / 500 us)
+    static const uint8_t  ROTARY_TIMER_NUM = 0;   // ESP32-S3 Hardware Timer 0
+    static const uint64_t ROTARY_POLL_US   = 500; // 500 us periodic sampling
 
     // Hardware PWM Timer Configuration (LEDC)
     static const uint32_t PWM_FREQ     = 5000; // 5kHz Anti-Flicker & Camera safe
@@ -106,8 +111,18 @@ public:
         s_rotary_fsm_state = R_START;
         s_rotary_delta = 0;
 
-        attachInterrupt(digitalPinToInterrupt(PIN_ROTARY_CLK), isr_rotary_change, CHANGE);
-        attachInterrupt(digitalPinToInterrupt(PIN_ROTARY_DT), isr_rotary_change, CHANGE);
+        if (s_rotary_timer != nullptr) {
+            timerEnd(s_rotary_timer);
+            s_rotary_timer = nullptr;
+        }
+        uint16_t timer_divider = static_cast<uint16_t>(getApbFrequency() / 1000000UL);
+        if (timer_divider == 0) timer_divider = 80;
+        s_rotary_timer = timerBegin(ROTARY_TIMER_NUM, timer_divider, true);
+        if (s_rotary_timer != nullptr) {
+            timerAttachInterrupt(s_rotary_timer, isr_rotary_sample, false);
+            timerAlarmWrite(s_rotary_timer, ROTARY_POLL_US, true);
+            timerAlarmEnable(s_rotary_timer);
+        }
 
         // 3. Load Saved Settings from Flash NVS
         loadFromNvs();
@@ -126,10 +141,10 @@ public:
         // 1. Process Rotary Rotation Delta from ISR
         int delta = 0;
         if (s_rotary_delta != 0) {
-            noInterrupts();
+            portENTER_CRITICAL(&s_rotary_mux);
             delta = s_rotary_delta;
             s_rotary_delta = 0;
-            interrupts();
+            portEXIT_CRITICAL(&s_rotary_mux);
 
             onRotaryTurn(delta);
         }
@@ -357,15 +372,25 @@ private:
     static volatile int s_rotary_delta;
     static volatile uint8_t s_rotary_fsm_state;
     static LightingManager* s_instance;
+    static hw_timer_t* s_rotary_timer;
+    static portMUX_TYPE s_rotary_mux;
 
-    static void isr_rotary_change() {
-        uint8_t pinstate = (digitalRead(PIN_ROTARY_CLK) << 1) | digitalRead(PIN_ROTARY_DT);
-        s_rotary_fsm_state = ROTARY_TABLE[s_rotary_fsm_state & 0x0F][pinstate];
-        uint8_t result = s_rotary_fsm_state & 0x30;
+    static void isr_rotary_sample() {
+        const uint32_t gpio_state = REG_READ(GPIO_IN_REG);
+        const uint8_t clk = (gpio_state >> PIN_ROTARY_CLK) & 1U;
+        const uint8_t dt = (gpio_state >> PIN_ROTARY_DT) & 1U;
+        const uint8_t pinstate = (clk << 1) | dt;
+        const uint8_t next = ROTARY_TABLE[s_rotary_fsm_state & 0x0F][pinstate];
+        s_rotary_fsm_state = next;
+        const uint8_t result = next & 0x30;
         if (result == DIR_CW) {
+            portENTER_CRITICAL_ISR(&s_rotary_mux);
             s_rotary_delta += 1;
+            portEXIT_CRITICAL_ISR(&s_rotary_mux);
         } else if (result == DIR_CCW) {
+            portENTER_CRITICAL_ISR(&s_rotary_mux);
             s_rotary_delta -= 1;
+            portEXIT_CRITICAL_ISR(&s_rotary_mux);
         }
     }
 
@@ -495,3 +520,5 @@ private:
 __attribute__((weak)) volatile int LightingManager::s_rotary_delta DRAM_ATTR = 0;
 __attribute__((weak)) volatile uint8_t LightingManager::s_rotary_fsm_state DRAM_ATTR = 0;
 __attribute__((weak)) LightingManager* LightingManager::s_instance DRAM_ATTR = nullptr;
+__attribute__((weak)) hw_timer_t* LightingManager::s_rotary_timer = nullptr;
+__attribute__((weak)) portMUX_TYPE LightingManager::s_rotary_mux = portMUX_INITIALIZER_UNLOCKED;
