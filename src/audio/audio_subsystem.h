@@ -7,6 +7,7 @@
 #include "../boot_voice_data.h"
 #include "../wifi_error_voice_data.h"
 #include "../ui/oled_dashboard.h"
+#include "tinyml_voice.h"
 
 /*
  * ======================================================================================
@@ -338,6 +339,9 @@ inline void mic_stream_task(void* pvParameters) {
                 voice_hangover_until_ms = now + 1800; // Hold open for 1.8s
             }
             g_mic_voice_active = (now < voice_hangover_until_ms);
+
+            // Feed 16kHz cleaned PCM into on-device TinyML ring for offline voice commands
+            tinyml_feed_samples(pcm_buffer, frames);
 
             // Stream PCM audio chunk over Wi-Fi UDP (12345) exclusively from onboard INMP441
             for (size_t s = 0; s < frames && tx_count < 512; s++) {

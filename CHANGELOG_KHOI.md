@@ -59,3 +59,14 @@ Tài liệu này tổng hợp toàn bộ các bản sửa lỗi, tối ưu phầ
   * Mở rộng chuẩn hóa wakeword đứng độc lập và theo ngữ cảnh (`nàng ơi`, `bình ơi`, `bé ơi`, `đàn ơi`...) → `đèn ơi`.
 * **Kiểm thử tự động (`tests/test_alexa_single_mic_voice.py`):**
   * Bổ sung `test_long_multi_clause_and_self_correction_prefers_final_intent` — đạt **`150/150` test PASS (100%)**.
+
+---
+
+## 5. Quy tắc Khóa Lỗi Nhóm & Nhận diện Giọng nói TinyML Offline (Commit mới nhất)
+* **Bộ quy tắc khóa lỗi tự động toàn nhóm (`AGENTS.md`, `tests/test_system_integration_guards.py`):**
+  * Bổ sung mục `TEAMWIDE CRITICAL INVARIANTS & REGRESSION GUARDS` vào `AGENTS.md` khóa các lỗi thực tế đã sửa (`PWM >= 20kHz`, khôi phục độ sáng `> 0%`, thứ tự `capBrightness()` sau `offline_reflex.update()`, ngưỡng lưu Flash NVS `<= 4.25V`, ngưỡng sạc `4.48V`, `ThreadingHTTPServer`).
+  * Bổ sung `test_18_teamwide_power_flash_brightness_and_server_guards` tự động kiểm tra và cảnh báo nếu có thành viên vô tình làm tái phát lỗi (`151/151` test PASS).
+* **Tích hợp TinyML Offline trực tiếp trên ESP32-S3 (`lib/CallMeKohi-project-1_inferencing/`, `src/audio/tinyml_voice.h`, `src/audio/audio_subsystem.h`, `src/main.cpp`):**
+  * Nhúng mô hình Edge Impulse `Quantized (int8)` (độ chính xác validation `92.5%`, `ROC AUC 0.99`) nhận diện **6 lệnh offline** (`bat_den`, `tat_den`, `hoc_bai`, `doc_sach`, `tang_sang`, `giam_sang`) và lọc `noise` / `unknown` mà không cần PC Server hay Wi-Fi.
+  * Tối ưu chống sụt áp khi chạy pin & độ nhạy phản hồi: chỉ suy luận khi `g_mic_last_peak >= 750`, độ tin cậy `>= 0.78`, `cooldown 1.2s` (`400ms` nếu chưa khớp), xóa sạch `s_tinyml_ring` sau mỗi lệnh, tắt ghi toast `"Đã lưu cài đặt"` (`commitNvs = false`), tạm dừng khi mở mã QR, và chỉ chạy song song với Wi-Fi khi đang cắm nguồn USB (`power.isDirectDc()`) để tránh sụt áp trên pin.
+  * Ngân sách bộ nhớ Gate 2: `Flash 57.9%`, `Static DRAM 49.4%` (còn dư `161.8 KB` Heap).

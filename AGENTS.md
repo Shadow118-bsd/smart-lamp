@@ -162,3 +162,24 @@
 * **Decoupling Capacitor:** Recommended `100nF` (`104`) ceramic capacitor directly across INMP441 `VDD`–`GND` to absorb 3.3V rail spikes from MAX98357A speaker or Wi-Fi TX bursts.
 * **Optional Series Protection Resistors:** `100Ω–220Ω` in series on `SCK`, `WS`, `SD` to limit fault current on breadboard slips and damp ringing.
 * **Acoustic Port Care:** Never blow forcefully directly into the MEMS port and keep solder flux/liquids away from the microphone hole.
+
+---
+
+## ⚠️ TEAMWIDE CRITICAL INVARIANTS & REGRESSION GUARDS (DO NOT REINTRODUCE)
+
+> **CRITICAL INSTRUCTION FOR ALL TEAM MEMBERS & AI ASSISTANTS:**
+> Every rule below corresponds to a real hardware/firmware failure already diagnosed and fixed on this project. **NEVER revert or bypass these guards** (enforced automatically by `tests/test_system_integration_guards.py` and `tests/run_all_tests.py`):
+
+1. **LED PWM Frequency >= `20.000 Hz` (`src/config/hardware_pins.h`):**
+   * **NEVER** lower `PWM_FREQ` to `5000 Hz` or anything `< 16000 Hz` — audible PWM whine leaks directly into the `16 kHz` INMP441 microphone and corrupts voice recognition.
+2. **Exact Brightness Restore `> 0%` (`src/lighting_manager.h`):**
+   * **NEVER** change `(m_saved_brightness > 0) ? m_saved_brightness : 80` back to `>= 40` — doing so forces low presets (`10%` Ban Đêm, `35%` Thư Giãn) back to `80%` on power-on.
+3. **UVLO Protection Order (`src/main.cpp`):**
+   * **ALWAYS** run `power.isCritical()` / `power.isLowBattery()` -> `lighting.capBrightness(0/20)` **AFTER** `offline_reflex.update()`, so automatic presence turn-on can never override low-battery protection.
+4. **Flash NVS Wear & Charger Calibration (`src/power_manager.h`):**
+   * **NEVER** raise the emergency NVS save threshold back to `<= 4.60f` (causes `720 writes/hour` Flash wear during normal battery operation); keep `<= 4.25f || m_state.is_critical`.
+   * Keep `V_THRESH_MODULE_CHARGE = 4.48f` and `current_mag < 260.0f` calibrated for the `~155 mA` baseline system load unless a dedicated `CHRG`/`VBUS` GPIO is wired.
+5. **Lossless Speaker Audio & Multi-Threaded Server (`src/audio/audio_subsystem.h`, `server/app.py`):**
+   * Keep `[VOICE_PULL:]` TCP pull (`/api/tts_pcm` + `ThreadingHTTPServer`) — **NEVER** revert `server/app.py` to single-threaded `HTTPServer` (causes `/api/status` polling to starve `/api/tts_pcm` and mute the speaker).
+6. **Mobile Captive Portal Scroll (`src/embedded_web_server.h`, `src/network/captive_portal.h`):**
+   * Keep `body` normal scrollable block flow (`touch-action: pan-y`), opaque cards (no `backdrop-filter: blur`), and idle-paused canvas visualizer.

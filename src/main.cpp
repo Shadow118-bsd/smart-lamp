@@ -474,6 +474,12 @@ void loop() {
     bool pc_server_active = (g_udp_ready && WiFi.status() == WL_CONNECTED &&
                              g_server_ip != IPAddress(0, 0, 0, 0) && !offline_reflex.isOffline());
 
+    // 🧠 Offline On-Device TinyML Voice Recognition:
+    //    Active when Wi-Fi is offline OR when on USB Direct DC without PC Server (never stacks Wi-Fi + TinyML on battery!)
+    bool allow_tinyml = !lighting.isQrScreenActive() &&
+                        ((WiFi.status() != WL_CONNECTED) || (!pc_server_active && power.isDirectDc()));
+    tinyml_try_recognize(allow_tinyml);
+
     // 🔒 Broadcast Telemetry (every 100ms on Serial, plus UDP only when PC Server is online)
     static unsigned long s_last_telemetry_call_ms = 0;
     if (now - s_last_telemetry_call_ms >= 100) {

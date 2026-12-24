@@ -402,6 +402,51 @@ class TestPeripheralAndRtosResourceSeparation(unittest.TestCase):
             "Thiếu vTaskDelay(pdMS_TO_TICKS(4)) trong mic_stream_task!"
         )
 
+    def test_18_teamwide_power_flash_brightness_and_server_guards(self):
+        """Khóa các lỗi thực tế đã sửa để thành viên khác không vô tình làm tái phát."""
+        # 1. PowerManager: không được ghi NVS khẩn cấp ở mức áp >= 4.30V (gây mòn Flash 720 lần/giờ)
+        pwr_path = os.path.join(SRC_DIR, "power_manager.h")
+        with open(pwr_path, "r", encoding="utf-8", errors="ignore") as f:
+            pwr_code = strip_c_comments(f.read())
+        self.assertIn(
+            "bus_voltage_v <= 4.25f", pwr_code,
+            "CẢNH BÁO: Ngưỡng lưu NVS khẩn cấp phải <= 4.25f để tránh mòn Flash ESP32 khi chạy pin!"
+        )
+        self.assertIn(
+            "V_THRESH_MODULE_CHARGE = 4.48f", pwr_code,
+            "CẢNH BÁO: Không tự ý nâng V_THRESH_MODULE_CHARGE lên 4.73f (sẽ nhận nhầm chạy pin thành đang sạc)!"
+        )
+
+        # 2. main.cpp: capBrightness(0/20) phải chạy SAU offline_reflex.update()
+        main_path = os.path.join(SRC_DIR, "main.cpp")
+        with open(main_path, "r", encoding="utf-8", errors="ignore") as f:
+            main_code = strip_c_comments(f.read())
+        idx_reflex = main_code.find("offline_reflex.update(")
+        idx_cap = main_code.find("lighting.capBrightness(")
+        self.assertGreater(idx_reflex, -1)
+        self.assertGreater(
+            idx_cap, idx_reflex,
+            "CẢNH BÁO: lighting.capBrightness() phải đặt SAU offline_reflex.update() để bảo vệ pin yếu!"
+        )
+
+        # 3. lighting_manager.h: khôi phục đúng độ sáng > 0% (không ép < 40% lên 80%)
+        light_path = os.path.join(SRC_DIR, "lighting_manager.h")
+        with open(light_path, "r", encoding="utf-8", errors="ignore") as f:
+            light_code = strip_c_comments(f.read())
+        self.assertIn(
+            "(m_saved_brightness > 0)", light_code,
+            "CẢNH BÁO: Phải giữ (m_saved_brightness > 0) để không làm mất mức sáng 10%/35% khi bật lại đèn!"
+        )
+
+        # 4. server/app.py: phải dùng ThreadingHTTPServer (tránh nghẽn /api/tts_pcm làm tịt loa)
+        srv_path = os.path.join(os.path.dirname(SRC_DIR), "server", "app.py")
+        with open(srv_path, "r", encoding="utf-8", errors="ignore") as f:
+            srv_code = f.read()
+        self.assertIn(
+            "ThreadingHTTPServer", srv_code,
+            "CẢNH BÁO: server/app.py phải dùng ThreadingHTTPServer để không bị nghẽn âm thanh loa!"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
