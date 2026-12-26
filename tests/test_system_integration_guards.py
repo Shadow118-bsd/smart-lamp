@@ -484,8 +484,8 @@ class TestPeripheralAndRtosResourceSeparation(unittest.TestCase):
             "CẢNH BÁO: Phải tạm dừng TinyML khi đang mở màn hình QR!"
         )
         self.assertIn(
-            "power.isDirectDc()", main_code,
-            "CẢNH BÁO: Không được chạy chồng TinyML + Wi-Fi khi đang dùng nguồn pin!"
+            "(power.isDirectDc() || power.isCharging())", main_code,
+            "CẢNH BÁO: Không được chạy chồng TinyML + Wi-Fi khi đang dùng nguồn pin thuần (chỉ cho phép khi cắm nguồn ngoài isDirectDc/isCharging)!"
         )
 
     def test_20_adaptive_mic_vad_wifi_11bg_and_stt_preemphasis_guards(self):

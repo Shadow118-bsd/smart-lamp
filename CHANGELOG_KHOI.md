@@ -94,7 +94,7 @@ Tài liệu này tổng hợp toàn bộ các bản sửa lỗi, tối ưu phầ
 
 ---
 
-## 7. Tăng Pre-Buffer Loa 8KB & Đồng Bộ Ngưỡng Đếm Xả Pin với Nhánh `Huy` (Commit mới nhất)
+## 7. Tăng Pre-Buffer Loa 8KB & Đồng Bộ Ngưỡng Đếm Xả Pin với Nhánh `Huy` (Commit `18b7680`)
 * **Ổn định phát giọng nói TCP khi mạch nóng hoặc mạng dao động (`src/audio/audio_subsystem.h`):**
   * Tăng `VOICE_PREBUFFER_BYTES` từ `4096` lên **`8192` byte** (~`256ms` @ 16kHz 16-bit mono, tận dụng trọn vùng đệm 8KB sẵn có, tốn `0` byte RAM thêm) để hấp thụ độ trễ Wi-Fi trước khi bật I2S loa.
   * Kéo dài thời gian chờ rút trọn bộ đệm sau khi server đóng TCP (`disc_ms`: `500ms` $\rightarrow$ **`1000ms`**) và timeout không có gói (`last_rx_ms`: `3000ms` $\rightarrow$ **`5000ms`**) để tránh cắt cụt câu khi chỉ kịp phát 1–2 chữ.
@@ -102,3 +102,12 @@ Tài liệu này tổng hợp toàn bộ các bản sửa lỗi, tối ưu phầ
 * **Đồng bộ hoàn toàn `src/power_manager.h` với nhánh `Huy`:**
   * Đổi lại ngưỡng đếm bộ đo thử xả pin (`m_used_mah`, `m_discharge_sec`) từ `current_mag >= 240.0f` về **`current_mag >= 20.0f`** (`git diff origin/Huy -- src/power_manager.h` = 0 dòng khác biệt, không xung đột khi merge).
 * **Kiểm chứng 3 Gate:** Gate 1 **`153/153` PASS (100%)**, Gate 2 **Flash `58.3%` / Static DRAM `49.3%`**, Gate 3 phần cứng thực tế trên `COM3` **PASS 100%**.
+
+---
+
+## 8. Mở TinyML Khi Cắm Nguồn Mạch Sạc (Không Mở PC Server) (Commit mới nhất)
+* **Mở rộng điều kiện nguồn ngoài cho TinyML Offline (`src/main.cpp`):**
+  * Cập nhật `allow_tinyml` từ `power.isDirectDc()` sang **`(power.isDirectDc() || power.isCharging())`** để khi cắm nguồn vào **cổng mạch sạc** (có Wi-Fi nhưng chưa mở PC Server) vẫn nhận lệnh giọng nói TinyML, đồng thời vẫn giữ nguyên khóa chặn chạy chồng `Wi-Fi + TinyML` khi chạy **pin thuần** và tạm dừng khi bật màn hình QR (`!lighting.isQrScreenActive()`).
+* **Đồng bộ quy tắc khóa & bộ kiểm thử (`AGENTS.md`, `tests/test_system_integration_guards.py`):**
+  * Cập nhật Rule #7 trong `AGENTS.md` và assertion trong `test_19` để khóa chặt điều kiện `(power.isDirectDc() || power.isCharging())`.
+* **Kiểm chứng 3 Gate:** Gate 1 **`153/153` PASS (100%)**, Gate 2 **Flash `58.3%` (`1,223,360` bytes) / Static DRAM `49.3%`**, Gate 3 phần cứng thực tế trên `COM3` **PASS 100%**.

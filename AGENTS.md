@@ -185,7 +185,7 @@
    * Keep `body` normal scrollable block flow (`touch-action: pan-y`), opaque cards (no `backdrop-filter: blur`), and idle-paused canvas visualizer.
 7. **TinyML Offline Noise Rejection & Battery/Wi-Fi Isolation (`src/audio/tinyml_voice.h`, `src/main.cpp`):**
    * **NEVER** lower `g_mic_last_peak >= 750` or `best_val >= 0.78f`, or remove `s_tinyml_active_hits >= 5`, `(best_val - second_val < 0.40f)`, `"noise"` / `"unknown"` rejection, or `memset(s_tinyml_ring, 0, ...)` — prevents room noise (`230–450`) and snack-bag/impulsive crackles from triggering false lamp ON/OFF or causing battery brown-outs.
-   * **NEVER** run `tinyml_try_recognize()` while `WiFi.status() == WL_CONNECTED` on battery (only allow offline or on `power.isDirectDc()`, and pause when `lighting.isQrScreenActive()`).
+   * **NEVER** run `tinyml_try_recognize()` while `WiFi.status() == WL_CONNECTED` on pure battery (only allow offline or on external power `power.isDirectDc() || power.isCharging()`, and pause when `lighting.isQrScreenActive()`).
 8. **Adaptive Mic VAD, Thermal `80 MHz`, Wi-Fi `802.11b/g` & `[NET_HEAL]` Lock (`src/audio/audio_subsystem.h`, `src/main.cpp`):**
    * **NEVER** revert `mic_stream_task()` to a low fixed VAD threshold (`max_peak >= 320` floods `60 ENOMEM/2s` on evening noise `~330`) or an uncapped noise floor (`1.9x / 1400` locks out normal speech). MUST keep `dyn_peak_thresh = constrain((int)(s_noise_peak * 1.55f), 380, 520)`, `dyn_mae_thresh = constrain((int)(s_noise_mae * 1.55f), 52, 85)`, and **ONLY update `s_noise_peak`/`s_noise_mae` when `max_peak < 380`**.
    * Keep `[NET_HEAL]` UDP self-recovery (`s_enomem_streak >= 8` -> `udp_audio.stop(); udp_audio.begin(UDP_AUDIO_PORT);` + `1500ms` drain, with `50ms / 250ms` light backoff).
