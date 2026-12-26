@@ -73,7 +73,7 @@ Tài liệu này tổng hợp toàn bộ các bản sửa lỗi, tối ưu phầ
 
 ---
 
-## 6. Ghép Chọn Lọc Phúc & Huy, Chống Sọc QR OLED, Phổ Quang Realtime & Khóa Ổn Định Mic/Wi-Fi/Loa (Commit mới nhất)
+## 6. Ghép Chọn Lọc Phúc & Huy, Chống Sọc QR OLED, Phổ Quang Realtime & Khóa Ổn Định Mic/Wi-Fi/Loa (Commit `e6caf18`)
 * **Ghép có chọn lọc các cải tiến an toàn từ nhánh `Phúc` và `Huy` (không gây xung đột phần cứng/TinyML):**
   * **Núm xoay KY-040 (`src/lighting_manager.h`, từ nhánh `Huy`):** Chuyển sang Hardware Timer 0 polling `2 kHz` (`500 µs`, đọc `GPIO_IN_REG` + `portMUX_TYPE`) giúp xoay mượt, chống nhiễu xung; đồng thời bỏ hiển thị màn thông báo `"DA LUU CAI DAT"` khi nhận lệnh giọng nói/điều khiển từ xa (`setLampState()`).
   * **Quản lý nguồn pin (`src/power_manager.h`, kết hợp `Huy` + `Phúc`):** Thêm I2C Glitch Guard (`2.50V–6.50V`), Boot/Source Transition Grace `5s`, Debounce `6–15s` cho các mốc neo điện áp đáy (chống tụt `%` ảo), giữ ngưỡng đếm xả đèn thực tế `current_mag >= 240.0f`.
@@ -91,3 +91,14 @@ Tài liệu này tổng hợp toàn bộ các bản sửa lỗi, tối ưu phầ
   * Thêm biểu đồ **Sơ Đồ Phổ Quang (`specCanvas`, 0–8 kHz Waterfall)** ngay dưới sóng âm, rút chu kỳ cập nhật dashboard xuống `80ms` (`pollStatusLoop`), hạ ngưỡng cắt nền hiển thị `180 -> 60`, giữ `pre-emphasis 0.35`, và bổ sung sửa đồng âm từ log thật (`đèn hơi`, `đèn ngôi`, `đèn nói`, `đẹp để`, `nghỉ ngơi`, `tăng thuế`).
 * **Khóa hồi quy & Kiểm thử tự động (`AGENTS.md`, `tests/test_system_integration_guards.py`):**
   * Chuẩn hóa ngưỡng `PWM_FREQ >= 20000`, thêm `test_19` (khóa chống ồn TinyML) và `test_20` (khóa Adaptive VAD `380..520` / `max_peak < 380`, `[NET_HEAL]`, `setCpuFrequencyMhz(80)`, `802.11b/g` + `GOT_IP`, `disc_ms`, `pre-emphasis 0.35`), đạt **`153/153` test cases PASS (100.0%)**, **Gate 2** (`Flash 58.3%`, `Static DRAM 49.3%`), và **Gate 3** thực tế trên mạch `COM3` PASS 100%.
+
+---
+
+## 7. Tăng Pre-Buffer Loa 8KB & Đồng Bộ Ngưỡng Đếm Xả Pin với Nhánh `Huy` (Commit mới nhất)
+* **Ổn định phát giọng nói TCP khi mạch nóng hoặc mạng dao động (`src/audio/audio_subsystem.h`):**
+  * Tăng `VOICE_PREBUFFER_BYTES` từ `4096` lên **`8192` byte** (~`256ms` @ 16kHz 16-bit mono, tận dụng trọn vùng đệm 8KB sẵn có, tốn `0` byte RAM thêm) để hấp thụ độ trễ Wi-Fi trước khi bật I2S loa.
+  * Kéo dài thời gian chờ rút trọn bộ đệm sau khi server đóng TCP (`disc_ms`: `500ms` $\rightarrow$ **`1000ms`**) và timeout không có gói (`last_rx_ms`: `3000ms` $\rightarrow$ **`5000ms`**) để tránh cắt cụt câu khi chỉ kịp phát 1–2 chữ.
+  * Giảm nhẹ hệ số gain phần mềm từ `11/10` (`1.1x`) xuống **`9/10` (`0.9x`)** để giảm dòng đỉnh trên đường 5V MAX98357A và tránh méo tiếng; xóa dòng log `[TCP AUDIO RX DONE]` bị in trùng.
+* **Đồng bộ hoàn toàn `src/power_manager.h` với nhánh `Huy`:**
+  * Đổi lại ngưỡng đếm bộ đo thử xả pin (`m_used_mah`, `m_discharge_sec`) từ `current_mag >= 240.0f` về **`current_mag >= 20.0f`** (`git diff origin/Huy -- src/power_manager.h` = 0 dòng khác biệt, không xung đột khi merge).
+* **Kiểm chứng 3 Gate:** Gate 1 **`153/153` PASS (100%)**, Gate 2 **Flash `58.3%` / Static DRAM `49.3%`**, Gate 3 phần cứng thực tế trên `COM3` **PASS 100%**.

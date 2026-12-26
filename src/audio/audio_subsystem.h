@@ -50,7 +50,7 @@ extern volatile int32_t g_mic_max_raw;
 
 // 8KB jitter pre-buffer for unlimited chunked streaming (saves 24KB SRAM vs old 32KB cap)
 #define VOICE_RAM_BUFFER_MAX (8 * 1024)
-#define VOICE_PREBUFFER_BYTES 4096 // ~128ms @ 16kHz 16-bit mono absorbs Wi-Fi jitter cleanly
+#define VOICE_PREBUFFER_BYTES 8192 // ~256ms @ 16kHz 16-bit mono absorbs Wi-Fi jitter cleanly (uses full 8KB buffer, 0 extra RAM)
 static uint8_t s_voice_ram_buffer[VOICE_RAM_BUFFER_MAX];
 static bool s_speaker_driver_active = false;
 static volatile bool s_mic_diag_busy = false;
@@ -697,7 +697,7 @@ inline void stream_audio_from_http_tcp(uint32_t total_bytes, uint32_t tts_id = 0
 
     g_speaker_playing = true;
 
-    while (received < target_bytes && (millis() - last_rx_ms < 3000)) {
+    while (received < target_bytes && (millis() - last_rx_ms < 5000)) {
         g_udp_backoff_until_ms = millis() + 1000;
         int avail = client.available();
         if (avail > 0) {
@@ -717,20 +717,20 @@ inline void stream_audio_from_http_tcp(uint32_t total_bytes, uint32_t tts_id = 0
                         i2s_started = speaker_acquire();
                         if (i2s_started) {
                             speaker_write_silence_ms(60);
-                            write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, dsp, 11, 10);
+                            write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, dsp, 9, 10);
                             if ((size_t)n > to_copy) {
-                                write_mono_pcm_chunk_to_i2s(rx_buf + to_copy, (size_t)n - to_copy, has_carry, carry_byte, dsp, 11, 10);
+                                write_mono_pcm_chunk_to_i2s(rx_buf + to_copy, (size_t)n - to_copy, has_carry, carry_byte, dsp, 9, 10);
                             }
                         }
                     }
                 } else {
-                    write_mono_pcm_chunk_to_i2s(rx_buf, (size_t)n, has_carry, carry_byte, dsp, 11, 10);
+                    write_mono_pcm_chunk_to_i2s(rx_buf, (size_t)n, has_carry, carry_byte, dsp, 9, 10);
                 }
             }
         } else {
             if (!client.connected()) {
                 if (disc_ms == 0) disc_ms = millis();
-                else if (millis() - disc_ms >= 500) break;
+                else if (millis() - disc_ms >= 1000) break;
             } else {
                 disc_ms = 0;
             }
@@ -740,13 +740,12 @@ inline void stream_audio_from_http_tcp(uint32_t total_bytes, uint32_t tts_id = 0
     }
 
     client.stop();
-    Serial.printf("[TCP AUDIO RX DONE] Target: %u, Streamed: %u bytes\n", target_bytes, received);
 
     if (!i2s_started && prebuf_len >= 4) {
         i2s_started = speaker_acquire();
         if (i2s_started) {
             speaker_write_silence_ms(60);
-            write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, dsp, 11, 10);
+            write_mono_pcm_chunk_to_i2s(s_voice_ram_buffer, prebuf_len, has_carry, carry_byte, dsp, 9, 10);
         }
     }
 
