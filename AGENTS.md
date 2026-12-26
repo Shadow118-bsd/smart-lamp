@@ -90,7 +90,7 @@
   * **Line 3 (`y = 34`):** `sensors.isMotionDetected()` / `sensors.isPresence()` (PIR GPIO 7, polled every `60ms`).
   * **Line 4–5 (`y = 45..63`):** `sensors.getSessionSeconds()` + Page 7 progress bar (`x=0, y=56, w=96, h=7`).
 * **Power Rail & EMI Safety Thresholds (Mandatory to Prevent OLED Glitches on Breadboard):**
-  * **Wi-Fi TX Power:** MUST keep `WiFi.setTxPower(WIFI_POWER_8_5dBm)` and `WiFi.setAutoReconnect(false)` in `src/main.cpp`. Default `19.5 dBm` + 4-second auto-reconnect scans draw ~400mA RF spikes that dip the 3.3V rail and inject EMI into `GPIO 8/9` I2C.
+  * **Wi-Fi TX Power:** MUST keep `WiFi.setTxPower(WIFI_POWER_8_5dBm)` and `WiFi.setAutoReconnect(false)` in `src/main.cpp`. On ESP32-S3 SuperMini, TX power `>= 13 dBm` (and default `19.5 dBm`) saturates the ceramic antenna/PA + dips the 3.3V rail, causing 83% Wi-Fi packet loss, LwIP `ENOMEM`, and OLED/I2C EMI glitches.
   * **Speaker Alert Amplitude (MAX98357A on shared rail):** Keep posture alert tone amplitude `<= 0.08` (`0.06..0.08`), overdue alert `<= 0.15`, startup chime `<= 0.25`, use finite `pdMS_TO_TICKS(100)` timeout on `i2s_write()` (NEVER `portMAX_DELAY` to avoid `TG0WDT_SYS_RST`), and call `enforce_hardware_shield()` immediately after alerts.
 * **Text Wrap Disabled:** `display.setTextWrap(false);` MUST be kept active. String overflows must never wrap to lower rows or displace neighboring lines.
 * **I2C Clock Speed:** MUST remain locked at **100kHz** (`100000`). NEVER increase to 400kHz, as 400kHz corrupts shared bus communications with the VL53L0X ToF sensor and drops GDDRAM data bytes.
@@ -183,3 +183,15 @@
    * Keep `[VOICE_PULL:]` TCP pull (`/api/tts_pcm` + `ThreadingHTTPServer`) — **NEVER** revert `server/app.py` to single-threaded `HTTPServer` (causes `/api/status` polling to starve `/api/tts_pcm` and mute the speaker).
 6. **Mobile Captive Portal Scroll (`src/embedded_web_server.h`, `src/network/captive_portal.h`):**
    * Keep `body` normal scrollable block flow (`touch-action: pan-y`), opaque cards (no `backdrop-filter: blur`), and idle-paused canvas visualizer.
+7. **TinyML Offline Noise Rejection & Battery/Wi-Fi Isolation (`src/audio/tinyml_voice.h`, `src/main.cpp`):**
+   * **NEVER** lower `g_mic_last_peak >= 750` or `best_val >= 0.78f`, or remove `s_tinyml_active_hits >= 5`, `(best_val - second_val < 0.40f)`, `"noise"` / `"unknown"` rejection, or `memset(s_tinyml_ring, 0, ...)` — prevents room noise (`230–450`) and snack-bag/impulsive crackles from triggering false lamp ON/OFF or causing battery brown-outs.
+   * **NEVER** run `tinyml_try_recognize()` while `WiFi.status() == WL_CONNECTED` on battery (only allow offline or on `power.isDirectDc()`, and pause when `lighting.isQrScreenActive()`).
+8. **Adaptive Mic VAD, Thermal `80 MHz`, Wi-Fi `802.11b/g` & `[NET_HEAL]` Lock (`src/audio/audio_subsystem.h`, `src/main.cpp`):**
+   * **NEVER** revert `mic_stream_task()` to a low fixed VAD threshold (`max_peak >= 320` floods `60 ENOMEM/2s` on evening noise `~330`) or an uncapped noise floor (`1.9x / 1400` locks out normal speech). MUST keep `dyn_peak_thresh = constrain((int)(s_noise_peak * 1.55f), 380, 520)`, `dyn_mae_thresh = constrain((int)(s_noise_mae * 1.55f), 52, 85)`, and **ONLY update `s_noise_peak`/`s_noise_mae` when `max_peak < 380`**.
+   * Keep `[NET_HEAL]` UDP self-recovery (`s_enomem_streak >= 8` -> `udp_audio.stop(); udp_audio.begin(UDP_AUDIO_PORT);` + `1500ms` drain, with `50ms / 250ms` light backoff).
+   * **NEVER** gate `udp_audio` on `WiFi.softAPgetStationNum() > 0` (lingering phones on `SmartLamp-AI` silently mute the mic); only pause while `lighting.isQrScreenActive()`.
+   * **ALWAYS** keep `setCpuFrequencyMhz(80)` in `setup()` (preserves full `80 MHz` APB clock for Wi-Fi/I2S/I2C/PWM while cooling ESP32-S3 SuperMini silicon from `75.3°C` to `~67°C` to prevent thermal RF drift), plus `esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G)`, `WiFi.setSleep(false)`, `esp_wifi_set_ps(WIFI_PS_NONE)`, and `WiFi.setTxPower(WIFI_POWER_8_5dBm)` inside `ARDUINO_EVENT_WIFI_STA_GOT_IP`.
+9. **STT Pre-Emphasis, TCP Speaker Full-Sentence Delivery & QR Anti-Banding (`server/app.py`, `src/audio/audio_subsystem.h`, `src/ui/oled_dashboard.h`):**
+   * **NEVER** raise `normalize_pcm_for_stt()` pre-emphasis above `0.35` (e.g. `0.65` over-boosts hiss and distorts `"Đèn ơi bật đèn"` into `"đèn led"`).
+   * Keep `g_speaker_playing = true;` + `g_udp_backoff_until_ms` BEFORE `client.connect()` and the `500ms` `!client.connected()` drain grace in `stream_audio_from_http_tcp()` (prevents `[TCP AUDIO] HTTP header timeout!` and 1–2 word cutoffs).
+   * Keep `SSD1306_SETDISPLAYCLOCKDIV` (`0xD5`) at `0xF0` in `oled_dashboard.h` (eliminates rolling-shutter black bars on phone camera QR scan).

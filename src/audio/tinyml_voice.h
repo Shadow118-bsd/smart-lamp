@@ -17,6 +17,8 @@ static volatile size_t s_tinyml_wr_idx = 0;
 static volatile bool s_tinyml_ready = false;
 static unsigned long s_tinyml_last_trigger_ms = 0;
 static unsigned long s_tinyml_voice_onset_ms = 0;
+static unsigned long s_tinyml_last_hit_ms = 0;
+static uint8_t s_tinyml_active_hits = 0;
 static bool s_tinyml_in_utterance = false;
 
 inline void tinyml_feed_samples(const int16_t* samples, size_t count) {
@@ -53,11 +55,16 @@ inline void tinyml_try_recognize(bool offline_mode_active) {
         return;
     }
 
-    // Require clear speech peak (>= 750) so room noise (230-450) NEVER triggers CPU-heavy inference on battery!
+    // Require clear speech peak (>= 750) AND sustained voiced hits (rejects brief snack-bag/click crackles!)
     if (g_mic_voice_active && g_mic_last_peak >= 750) {
         if (!s_tinyml_in_utterance) {
             s_tinyml_in_utterance = true;
             s_tinyml_voice_onset_ms = now;
+            s_tinyml_active_hits = 1;
+            s_tinyml_last_hit_ms = now;
+        } else if (now - s_tinyml_last_hit_ms >= 35UL) {
+            if (s_tinyml_active_hits < 255) s_tinyml_active_hits++;
+            s_tinyml_last_hit_ms = now;
         }
         // Wait ~750ms after voice onset so the command is cleanly centered in the 1.25s ring
         if (now - s_tinyml_voice_onset_ms < 750UL) {
@@ -68,7 +75,12 @@ inline void tinyml_try_recognize(bool offline_mode_active) {
         if (now - s_tinyml_voice_onset_ms < 750UL) return;
     }
 
+    bool sustained_speech = (s_tinyml_active_hits >= 5);
     s_tinyml_in_utterance = false;
+    s_tinyml_active_hits = 0;
+    if (!sustained_speech) {
+        return;
+    }
 
     ei::signal_t signal;
     signal.total_length = EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE;
@@ -84,17 +96,22 @@ inline void tinyml_try_recognize(bool offline_mode_active) {
 
     const char* best_label = "unknown";
     float best_val = 0.0f;
+    float second_val = 0.0f;
     for (size_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++) {
-        if (result.classification[i].value > best_val) {
-            best_val = result.classification[i].value;
+        float v = result.classification[i].value;
+        if (v > best_val) {
+            second_val = best_val;
+            best_val = v;
             best_label = result.classification[i].label;
+        } else if (v > second_val) {
+            second_val = v;
         }
     }
 
-    Serial.printf("[TINYML] Top='%s' (%.2f)\n", best_label, best_val);
+    Serial.printf("[TINYML] Top='%s' (%.2f, 2nd=%.2f)\n", best_label, best_val, second_val);
 
-    // High confidence threshold (>= 0.78) prevents false triggers; short 400ms retry if rejected
-    if (best_val < 0.78f || strcmp(best_label, "noise") == 0 || strcmp(best_label, "unknown") == 0) {
+    // High confidence threshold (>= 0.78) + clear margin (>= 0.40) prevents false triggers from crinkles/noise
+    if (best_val < 0.78f || (best_val - second_val < 0.40f) || strcmp(best_label, "noise") == 0 || strcmp(best_label, "unknown") == 0) {
         s_tinyml_last_trigger_ms = now - 800UL;
         return;
     }

@@ -356,7 +356,7 @@ class TestPeripheralAndRtosResourceSeparation(unittest.TestCase):
         self.assertNotEqual(ch_warm, ch_cool, "XUNG ĐỘT PWM: PWM_CH_WARM và PWM_CH_COOL trùng kênh!")
 
         pwm_freq = get_def("PWM_FREQ")
-        self.assertGreaterEqual(pwm_freq, 16000, "PWM_FREQ < 16kHz sẽ lọt vào dải nghe và gây rè micro/loa!")
+        self.assertGreaterEqual(pwm_freq, 20000, "PWM_FREQ phải >= 20000 Hz theo AGENTS.md để tránh rít micro INMP441!")
 
         udp_ports = [get_def("UDP_AUDIO_PORT"), get_def("UDP_TELEMETRY_PORT"), get_def("UDP_SPEAKER_PORT")]
         self.assertEqual(len(set(udp_ports)), 3, f"XUNG ĐỘT UDP PORT: {udp_ports}")
@@ -445,6 +445,114 @@ class TestPeripheralAndRtosResourceSeparation(unittest.TestCase):
         self.assertIn(
             "ThreadingHTTPServer", srv_code,
             "CẢNH BÁO: server/app.py phải dùng ThreadingHTTPServer để không bị nghẽn âm thanh loa!"
+        )
+
+    def test_19_tinyml_noise_rejection_and_battery_wifi_isolation(self):
+        """Khóa ngưỡng chống nhận nhầm tiếng ồn và chống sụt áp pin cho TinyML Offline."""
+        tinyml_path = os.path.join(SRC_DIR, "audio", "tinyml_voice.h")
+        with open(tinyml_path, "r", encoding="utf-8", errors="ignore") as f:
+            tinyml_code = strip_c_comments(f.read())
+
+        self.assertIn(
+            "g_mic_last_peak >= 750", tinyml_code,
+            "CẢNH BÁO: TinyML phải giữ ngưỡng g_mic_last_peak >= 750 để tiếng ồn phòng (230-450) không tự bật/tắt đèn!"
+        )
+        self.assertIn(
+            "best_val < 0.78f", tinyml_code,
+            "CẢNH BÁO: TinyML phải giữ ngưỡng tin cậy >= 0.78f trước khi thực thi lệnh!"
+        )
+        self.assertIn('"noise"', tinyml_code)
+        self.assertIn('"unknown"', tinyml_code)
+        self.assertIn(
+            "s_tinyml_active_hits >= 5", tinyml_code,
+            "CẢNH BÁO: TinyML phải giữ bộ đếm tiếng nói liên tục (s_tinyml_active_hits >= 5) để chặn tiếng bóc bịch bánh/lách tách!"
+        )
+        self.assertIn(
+            "best_val - second_val < 0.40f", tinyml_code,
+            "CẢNH BÁO: TinyML phải giữ kiểm tra margin >= 0.40f để không lẫn tạp âm!"
+        )
+        self.assertIn(
+            "memset(s_tinyml_ring, 0", tinyml_code,
+            "CẢNH BÁO: Phải xóa sạch s_tinyml_ring sau mỗi lệnh để tránh lẫn âm sang lệnh tiếp theo!"
+        )
+
+        main_path = os.path.join(SRC_DIR, "main.cpp")
+        with open(main_path, "r", encoding="utf-8", errors="ignore") as f:
+            main_code = strip_c_comments(f.read())
+        self.assertIn(
+            "!lighting.isQrScreenActive()", main_code,
+            "CẢNH BÁO: Phải tạm dừng TinyML khi đang mở màn hình QR!"
+        )
+        self.assertIn(
+            "power.isDirectDc()", main_code,
+            "CẢNH BÁO: Không được chạy chồng TinyML + Wi-Fi khi đang dùng nguồn pin!"
+        )
+
+    def test_20_adaptive_mic_vad_wifi_11bg_and_stt_preemphasis_guards(self):
+        """Khóa bộ lọc VAD thích nghi chống tràn ENOMEM (12), Wi-Fi 802.11b/g + GOT_IP, TCP loa trọn câu & pre-emphasis 0.35."""
+        audio_path = os.path.join(SRC_DIR, "audio", "audio_subsystem.h")
+        with open(audio_path, "r", encoding="utf-8", errors="ignore") as f:
+            audio_code = strip_c_comments(f.read())
+
+        self.assertIn(
+            "dyn_peak_thresh", audio_code,
+            "CẢNH BÁO: mic_stream_task() phải dùng Adaptive Noise-Floor VAD (dyn_peak_thresh), không dùng ngưỡng cố định 320 dễ tràn ENOMEM khi phòng ồn!"
+        )
+        self.assertIn(
+            "s_noise_peak * 1.55f), 380, 520)", audio_code,
+            "CẢNH BÁO: Ngưỡng Adaptive VAD phải khóa trong (s_noise_peak * 1.55f, 380..520) để vừa chặn ồn nền ~330 vừa không khóa giọng nói!"
+        )
+        self.assertRegex(
+            audio_code, r"s_noise_mae\s*\*\s*1\.55f\),\s*52,\s*85\)",
+            "CẢNH BÁO: Ngưỡng MAE Adaptive VAD phải khóa trong (s_noise_mae * 1.55f, 52..85)!"
+        )
+        self.assertIn(
+            "else if (max_peak < 380)", audio_code,
+            "CẢNH BÁO: Chỉ được cập nhật nền ồn khi max_peak < 380 (tránh học nhầm giọng nói thành tiếng ồn làm tự khóa mic)!"
+        )
+        self.assertIn(
+            "s_enomem_streak >= 8", audio_code,
+            "CẢNH BÁO: Phải giữ cơ chế tự phục hồi [NET_HEAL] (s_enomem_streak >= 8) xả bộ đệm & rebind udp_audio!"
+        )
+        self.assertNotIn(
+            "softap_busy", audio_code,
+            "CẢNH BÁO: Không được tắt mic theo WiFi.softAPgetStationNum() > 0 (điện thoại dính SoftAP sẽ làm tắt mic ngầm); dùng lighting.isQrScreenActive()!"
+        )
+        self.assertIn(
+            "lighting.isQrScreenActive()", audio_code,
+            "CẢNH BÁO: Chỉ tạm dừng UDP mic khi đang mở màn hình QR (lighting.isQrScreenActive())!"
+        )
+        self.assertIn(
+            "disc_ms", audio_code,
+            "CẢNH BÁO: stream_audio_from_http_tcp() phải chờ rút sạch buffer sau !client.connected() để loa không bị cắt sau 1-2 chữ!"
+        )
+
+        main_path = os.path.join(SRC_DIR, "main.cpp")
+        with open(main_path, "r", encoding="utf-8", errors="ignore") as f:
+            main_code = strip_c_comments(f.read())
+        self.assertIn(
+            "setCpuFrequencyMhz(80)", main_code,
+            "CẢNH BÁO: Phải giữ setCpuFrequencyMhz(80) để giảm nhiệt lõi ESP32-S3 SuperMini (75°C -> ~67°C), tránh trôi tần số RF gây ENOMEM!"
+        )
+        self.assertIn(
+            "ARDUINO_EVENT_WIFI_STA_GOT_IP", main_code,
+            "CẢNH BÁO: Phải khóa lại WiFi.setSleep(false) + WIFI_PS_NONE + 8.5dBm trong ARDUINO_EVENT_WIFI_STA_GOT_IP!"
+        )
+        self.assertIn(
+            "WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G", main_code,
+            "CẢNH BÁO: Phải giữ chuẩn 802.11b/g trên WIFI_IF_STA để tránh nghẽn 11n MCS7 gây treo ping 3400ms!"
+        )
+
+        app_path = os.path.join(ROOT_DIR, "server", "app.py")
+        with open(app_path, "r", encoding="utf-8", errors="ignore") as f:
+            app_code = f.read()
+        self.assertIn(
+            "0.35 * arr[:-1]", app_code,
+            "CẢNH BÁO: Không được tăng pre-emphasis quá 0.35 (0.65 làm méo tiếng Google STT thành 'đèn led')!"
+        )
+        self.assertNotIn(
+            "0.65 * arr[:-1]", app_code,
+            "CẢNH BÁO: Phát hiện pre-emphasis 0.65 gây méo tiếng STT trong server/app.py!"
         )
 
 

@@ -1,6 +1,6 @@
 # Nhật Ký Thay Đổi — Nhánh `Khôi`
 
-Tài liệu này tổng hợp toàn bộ các bản sửa lỗi, tối ưu phần cứng/firmware và nâng cấp trợ lý giọng nói đã kiểm thử (`149/149` test cases PASS) trên nhánh `Khôi`.
+Tài liệu này tổng hợp toàn bộ các bản sửa lỗi, tối ưu phần cứng/firmware và nâng cấp trợ lý giọng nói đã kiểm thử (`153/153` test cases PASS) trên nhánh `Khôi`.
 
 ---
 
@@ -70,3 +70,24 @@ Tài liệu này tổng hợp toàn bộ các bản sửa lỗi, tối ưu phầ
   * Nhúng mô hình Edge Impulse `Quantized (int8)` (độ chính xác validation `92.5%`, `ROC AUC 0.99`) nhận diện **6 lệnh offline** (`bat_den`, `tat_den`, `hoc_bai`, `doc_sach`, `tang_sang`, `giam_sang`) và lọc `noise` / `unknown` mà không cần PC Server hay Wi-Fi.
   * Tối ưu chống sụt áp khi chạy pin & độ nhạy phản hồi: chỉ suy luận khi `g_mic_last_peak >= 750`, độ tin cậy `>= 0.78`, `cooldown 1.2s` (`400ms` nếu chưa khớp), xóa sạch `s_tinyml_ring` sau mỗi lệnh, tắt ghi toast `"Đã lưu cài đặt"` (`commitNvs = false`), tạm dừng khi mở mã QR, và chỉ chạy song song với Wi-Fi khi đang cắm nguồn USB (`power.isDirectDc()`) để tránh sụt áp trên pin.
   * Ngân sách bộ nhớ Gate 2: `Flash 57.9%`, `Static DRAM 49.4%` (còn dư `161.8 KB` Heap).
+
+---
+
+## 6. Ghép Chọn Lọc Phúc & Huy, Chống Sọc QR OLED, Phổ Quang Realtime & Khóa Ổn Định Mic/Wi-Fi/Loa (Commit mới nhất)
+* **Ghép có chọn lọc các cải tiến an toàn từ nhánh `Phúc` và `Huy` (không gây xung đột phần cứng/TinyML):**
+  * **Núm xoay KY-040 (`src/lighting_manager.h`, từ nhánh `Huy`):** Chuyển sang Hardware Timer 0 polling `2 kHz` (`500 µs`, đọc `GPIO_IN_REG` + `portMUX_TYPE`) giúp xoay mượt, chống nhiễu xung; đồng thời bỏ hiển thị màn thông báo `"DA LUU CAI DAT"` khi nhận lệnh giọng nói/điều khiển từ xa (`setLampState()`).
+  * **Quản lý nguồn pin (`src/power_manager.h`, kết hợp `Huy` + `Phúc`):** Thêm I2C Glitch Guard (`2.50V–6.50V`), Boot/Source Transition Grace `5s`, Debounce `6–15s` cho các mốc neo điện áp đáy (chống tụt `%` ảo), giữ ngưỡng đếm xả đèn thực tế `current_mag >= 240.0f`.
+  * **PC Server & Giao thức Loa/Trạng thái (`server/app.py`, `src/main.cpp`, `src/audio/audio_subsystem.h`, từ nhánh `Phúc`):** Thêm TTS RAM cache LRU40, timeout `2.5s` Edge TTS, chuẩn hóa văn bản đọc, hàng đợi loa tuần tự (`g_speaker_queue`) + ID định danh PCM (`/api/tts_pcm?id=<id>`), đồng bộ trạng thái đèn `LAMP_STATE` JSON lên dashboard, và dò LAN đa subnet (`/23`, `/22`, `smartlamp.local`).
+* **Sửa triệt để lỗi sọc đen camera khi quét QR OLED (`src/ui/oled_dashboard.h`, `tests/test_bug_regression_guards.py`):**
+  * Đổi thanh ghi tần số dao động nội `SSD1306_SETDISPLAYCLOCKDIV (0xD5)` từ `0x80` $\rightarrow$ **`0xF0`** (tốn `0` byte RAM/Flash) để triệt hiện tượng rolling-shutter banding trên camera điện thoại.
+* **Khắc phục triệt để rớt gói Wi-Fi, `ENOMEM (12)`, nhiệt độ chip & cắt tiếng loa (`src/main.cpp`, `src/audio/audio_subsystem.h`):**
+  * **Adaptive Noise-Floor VAD:** Thay ngưỡng cố định `320` bằng ngưỡng thích nghi `s_noise_peak * 1.55f` (khóa chặt `380..520`) và `s_noise_mae * 1.55f` (`52..85`), **chỉ cập nhật nền ồn khi `max_peak < 380`** — loại bỏ hoàn toàn cơn bão `60 ENOMEM/2s` khi phòng ồn buổi tối (~`330`) mà không tự khóa giọng nói.
+  * **Tự phục hồi `[NET_HEAL]` & khóa QR:** Khi `s_enomem_streak >= 8`, tự xả bộ đệm `1.5s` và rebind `udp_audio` (backoff nhẹ `50ms / 250ms`); chỉ dừng gửi UDP mic khi `lighting.isQrScreenActive()` (tránh tắt mic ngầm khi điện thoại dính `SmartLamp-AI`).
+  * **Ổn định RF & hạ nhiệt ESP32-S3 SuperMini:** Chạy CPU **`80 MHz`** (`setCpuFrequencyMhz(80)`, giữ nguyên APB `80 MHz`, hạ `ChipT` từ `75.3°C` xuống `~67.3°C`), khóa chuẩn **`802.11b/g`** trên `WIFI_IF_STA`, và khóa lại `WiFi.setSleep(false)` + `WIFI_PS_NONE` + `WIFI_POWER_8_5dBm` ngay trong sự kiện `ARDUINO_EVENT_WIFI_STA_GOT_IP` (đưa `ping 1024 byte` từ `50% loss / 3400ms` về `0% loss / 4–51ms`). Thêm chẩn đoán `Heap`, `MaxBlk`, `ChipT` vào `[LAMP_NET]` & `WIFI_INFO`.
+  * **Loa TCP đọc trọn câu:** Đặt `g_speaker_playing = true` và `g_udp_backoff_until_ms` ngay trước `client.connect()`, tạm dừng telemetry UDP khi loa đang phát (`udp_tx_allowed`), và chờ rút sạch buffer `500ms` (`disc_ms`) sau `!client.connected()`.
+* **Chống tạp âm rời rạc cho TinyML Offline (`src/audio/tinyml_voice.h`):**
+  * Bổ sung đếm nhịp tiếng nói liên tục (`s_tinyml_active_hits >= 5`) và kiểm tra khoảng cách nhãn top 1 – top 2 (`best_val - second_val >= 0.40f`) để chặn tiếng bóc bịch bánh / lách tách kích nhầm lệnh.
+* **Dashboard Sơ Đồ Phổ Quang Thời Gian Thực & Sửa Đồng Âm (`server/app.py`):**
+  * Thêm biểu đồ **Sơ Đồ Phổ Quang (`specCanvas`, 0–8 kHz Waterfall)** ngay dưới sóng âm, rút chu kỳ cập nhật dashboard xuống `80ms` (`pollStatusLoop`), hạ ngưỡng cắt nền hiển thị `180 -> 60`, giữ `pre-emphasis 0.35`, và bổ sung sửa đồng âm từ log thật (`đèn hơi`, `đèn ngôi`, `đèn nói`, `đẹp để`, `nghỉ ngơi`, `tăng thuế`).
+* **Khóa hồi quy & Kiểm thử tự động (`AGENTS.md`, `tests/test_system_integration_guards.py`):**
+  * Chuẩn hóa ngưỡng `PWM_FREQ >= 20000`, thêm `test_19` (khóa chống ồn TinyML) và `test_20` (khóa Adaptive VAD `380..520` / `max_peak < 380`, `[NET_HEAL]`, `setCpuFrequencyMhz(80)`, `802.11b/g` + `GOT_IP`, `disc_ms`, `pre-emphasis 0.35`), đạt **`153/153` test cases PASS (100.0%)**, **Gate 2** (`Flash 58.3%`, `Static DRAM 49.3%`), và **Gate 3** thực tế trên mạch `COM3` PASS 100%.

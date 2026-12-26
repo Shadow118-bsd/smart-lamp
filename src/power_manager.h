@@ -67,6 +67,15 @@ public:
     // Thời gian cắm sạc liên tục tối đa để tự động chốt no pin 100% (4 tiếng)
     static const uint32_t OVERNIGHT_SATURATION_TIME_MS = 14400000;
 
+    // Ngưỡng & bộ bảo vệ ổn định % Pin (Fuel Gauge Stability Guards)
+    static constexpr float V_VALID_MIN = 2.50f;
+    static constexpr float V_VALID_MAX = 6.50f;
+    static const uint32_t BOOT_GRACE_MS = 5000;
+    static const uint32_t SOURCE_TRANSITION_GRACE_MS = 5000;
+    static const uint16_t ANCHOR_20_SAMPLES = 30; // 15s liên tục @ 500ms
+    static const uint16_t ANCHOR_5_SAMPLES = 30;  // 15s liên tục @ 500ms
+    static const uint16_t ANCHOR_0_SAMPLES = 12;  // 6s liên tục @ 500ms
+
     PowerManager() 
         : m_wire(&Wire), 
           m_ina219(nullptr), 
@@ -110,6 +119,9 @@ public:
         m_last_reconnect_ms = millis();
         m_last_coulomb_ms = millis();
         m_last_nvs_save_ms = millis();
+        m_boot_ms = m_last_sample_ms;
+        m_source_changed_ms = m_last_sample_ms;
+        resetAnchorCounters();
 
         // 1. Khôi phục trạng thái % Pin và mAh đã lưu từ Flash NVS
         loadStateFromNVS();
@@ -155,12 +167,12 @@ public:
         Serial.printf("[COULOMB] Restored Battery State: %d%% (%.1f / %.1f mAh)\n", 
                       m_state.battery_percent, m_rem_mah, BATTERY_NOMINAL_MAH);
 
-        // Đọc mẫu ban đầu để lấp đầy giá trị lọc EMA
-        readSensorsRaw();
-        m_v_filtered = m_v_raw;
-        m_i_filtered = m_i_raw;
-
-        evaluateState(0.5f);
+        // Đọc mẫu ban đầu để lấp đầy giá trị lọc EMA (không cộng/trừ mAh hay ghi NVS khi boot)
+        if (readSensorsRaw()) {
+            m_v_filtered = m_v_raw;
+            m_i_filtered = m_i_raw;
+            evaluateState(0.0f);
+        }
 
         return true;
     }
@@ -187,12 +199,15 @@ public:
                         m_ina219->setCalibration_32V_2A();
                         m_online = true;
                         m_state.hardware_online = true;
+                        m_boot_ms = now;
+                        m_source_changed_ms = now;
+                        resetAnchorCounters();
                         Serial.printf("[INA219] RECONNECTED on detected address 0x%02X!\n", m_active_addr);
-                        readSensorsRaw();
-                        m_v_filtered = m_v_raw;
-                        m_i_filtered = m_i_raw;
-
-        evaluateState(0.5f);
+                        if (readSensorsRaw()) {
+                            m_v_filtered = m_v_raw;
+                            m_i_filtered = m_i_raw;
+                            evaluateState(0.0f);
+                        }
                     }
                 }
             }
@@ -203,6 +218,12 @@ public:
         if (now - m_last_sample_ms < SAMPLE_INTERVAL_MS) {
             return;
         }
+        m_last_sample_ms = now;
+
+        // Đọc giá trị từ phần cứng & bỏ qua mẫu I2C lỗi/rác
+        if (!readSensorsRaw()) {
+            return;
+        }
 
         // Tính khoảng thời gian delta t (giây) cho bộ tích phân Coulomb
         float delta_sec = (now - m_last_coulomb_ms) / 1000.0f;
@@ -210,14 +231,15 @@ public:
             delta_sec = 0.5f; // Giới hạn biên an toàn sau delay
         }
         m_last_coulomb_ms = now;
-        m_last_sample_ms = now;
 
-        // Đọc giá trị từ phần cứng
-        readSensorsRaw();
-
-        // Lọc nhiễu Exponential Moving Average (EMA) chống gai hài PWM 5kHz
-        m_v_filtered = 0.70f * m_v_raw + 0.30f * m_v_filtered;
-        m_i_filtered = 0.70f * m_i_raw + 0.30f * m_i_filtered;
+        // Lọc nhiễu Exponential Moving Average (EMA) chống gai hài PWM
+        if (m_v_filtered < V_VALID_MIN) {
+            m_v_filtered = m_v_raw;
+            m_i_filtered = m_i_raw;
+        } else {
+            m_v_filtered = 0.70f * m_v_raw + 0.30f * m_v_filtered;
+            m_i_filtered = 0.70f * m_i_raw + 0.30f * m_i_filtered;
+        }
 
         // Đánh giá trạng thái nguồn, tích phân Coulomb và bảo vệ
         evaluateState(delta_sec);
@@ -236,6 +258,7 @@ public:
         m_state.battery_percent = 100;
         m_state.is_low_battery = false;
         m_state.is_critical = false;
+        resetAnchorCounters();
         saveStateToNVS(true); // Ghi đè ngay lập tức
         Serial.println(F("[COULOMB] Battery fully calibrated to 100% & discharge counters reset!"));
     }
@@ -327,12 +350,29 @@ public:
     uint8_t getActiveAddress() const { return m_active_addr; }
 
 private:
-    void readSensorsRaw() {
-        if (!m_ina219) return;
-        m_v_raw = m_ina219->getBusVoltage_V();
-        m_shunt_raw = m_ina219->getShuntVoltage_mV();
-        m_i_raw = m_ina219->getCurrent_mA();
-        m_p_raw = m_ina219->getPower_mW();
+    void resetAnchorCounters() {
+        m_anchor_20_count = 0;
+        m_anchor_5_count = 0;
+        m_anchor_0_count = 0;
+    }
+
+    bool readSensorsRaw() {
+        if (!m_ina219) return false;
+        float v = m_ina219->getBusVoltage_V();
+        float shunt = m_ina219->getShuntVoltage_mV();
+        float i = m_ina219->getCurrent_mA();
+        float p = m_ina219->getPower_mW();
+
+        // I2C Glitch Guard: bỏ qua mẫu đọc lỗi 0.0V hoặc giá trị bất thường ngoài dải
+        if (!isfinite(v) || v < V_VALID_MIN || v > V_VALID_MAX || !isfinite(i)) {
+            return false;
+        }
+
+        m_v_raw = v;
+        m_shunt_raw = shunt;
+        m_i_raw = i;
+        m_p_raw = p;
+        return true;
     }
 
     /**
@@ -345,6 +385,7 @@ private:
         m_state.power_mw = m_p_raw;
 
         unsigned long now = millis();
+        PowerSourceType prev_source = m_state.source;
 
         // Lấy độ lớn dòng điện tuyệt đối |I| (chống dòng ngược âm khi chạy nguồn pin)
         float current_mag = fabsf(m_i_filtered);
@@ -360,19 +401,27 @@ private:
             if (m_low_v_charge_count > 0) m_low_v_charge_count--;
         }
         bool is_charging_module = (m_low_v_charge_count >= 2);
+        bool charge_zone = low_v_charge_candidate || (m_low_v_charge_count > 0);
 
         // Cắm nguồn USB qua cổng ESP32 (V >= 4.90V hoặc có tín hiệu USB CDC), KHÔNG phải sạc mạch nhỏ
         bool is_direct_usb = ((m_state.bus_voltage_v >= V_THRESH_ESP32_CHARGE) || HWCDC::isPlugged()) && !is_charging_module;
 
         if (is_charging_module) {
             // --- ⚡ ĐANG SẠC PIN THẬT QUA MẠCH SẠC (REAL CHARGING) ---
+            if (prev_source == POWER_SRC_BATTERY) {
+                m_source_changed_ms = now;
+            }
+            resetAnchorCounters();
+
             if (m_charging_start_ms == 0) {
                 m_charging_start_ms = now; // Ghi nhận thời điểm bắt đầu cắm sạc
             }
 
             // Tự động nạp bù lượng điện tích theo tốc độ sạc chuẩn (~800mA)
-            float charge_added_mah = (VIRTUAL_CHARGE_RATE_MA * delta_sec) / 3600.0f;
-            m_rem_mah += charge_added_mah;
+            if (delta_sec > 0.0f) {
+                float charge_added_mah = (VIRTUAL_CHARGE_RATE_MA * delta_sec) / 3600.0f;
+                m_rem_mah += charge_added_mah;
+            }
 
             // Kiểm tra bão hòa đầy 100% (Saturation Lock)
             bool time_saturated = (now - m_charging_start_ms >= OVERNIGHT_SATURATION_TIME_MS);
@@ -390,6 +439,10 @@ private:
             m_state.is_critical = false;
         } else if (is_direct_usb) {
             // --- 🔌 CẮM NGUỒN TRỰC TIẾP QUA ESP32 (DIRECT DC PASS-THROUGH - KHÔNG SẠC PIN) ---
+            if (prev_source == POWER_SRC_BATTERY) {
+                m_source_changed_ms = now;
+            }
+            resetAnchorCounters();
             m_charging_start_ms = 0;
             m_state.source = POWER_SRC_DIRECT_DC;
             m_state.is_charging = false; // TẮT TIA SÉT ⚡ (Hiển thị ký hiệu [DC] trên OLED)
@@ -398,52 +451,75 @@ private:
             // ĐÓNG BĂNG DUNG LƯỢNG PIN: Không cộng mAh ảo và không trừ mAh xả pin!
         } else {
             // --- 🔋 ĐANG CHẠY BẰNG PIN (BATTERY / DISCHARGING) ---
-            // Nếu mạch sạc vừa ngắt khi pin đầy (từ chế độ sạc chuyển sang >=4.55V), hoặc NVS bị kẹt 0-2%
-            // trong khi điện áp boost thực tế đang khỏe (>=4.55V), tự đồng bộ lại 100% để thoát báo ảo !LOW.
-            if ((m_state.source == POWER_SRC_MAINS || m_rem_mah <= 0.02f * BATTERY_NOMINAL_MAH) &&
-                m_state.bus_voltage_v >= 4.55f && current_mag < 260.0f) {
-                m_rem_mah = BATTERY_NOMINAL_MAH;
-                m_used_mah = 0.0f;
-                m_discharge_sec = 0.0f;
-                saveStateToNVS(true);
+            if (prev_source != POWER_SRC_BATTERY) {
+                m_source_changed_ms = now;
+                resetAnchorCounters();
             }
             m_charging_start_ms = 0;
             m_state.source = POWER_SRC_BATTERY;
             m_state.is_charging = false;
 
-            // Dòng tải thực tế của hệ thống: Lấy độ lớn tuyệt đối |I| (chống dòng ngược âm)
-            float load_current = (current_mag > 5.0f) ? current_mag : 6.0f;
+            if (delta_sec > 0.0f) {
+                // Dòng tải thực tế của hệ thống: Lấy độ lớn tuyệt đối |I| (chống dòng ngược âm)
+                float load_current = (current_mag > 5.0f) ? current_mag : 6.0f;
 
-            // Dòng xả thực rút từ cell pin 3.7V qua mạch Boost
-            float battery_draw_ma = load_current * BOOST_CURRENT_RATIO;
+                // Dòng xả thực rút từ cell pin 3.7V qua mạch Boost
+                float battery_draw_ma = load_current * BOOST_CURRENT_RATIO;
 
-            // Tích phân trừ dung lượng Coulomb
-            float discharge_mah = (battery_draw_ma * delta_sec) / 3600.0f;
-            m_rem_mah -= discharge_mah;
+                // Tích phân trừ dung lượng Coulomb
+                float discharge_mah = (battery_draw_ma * delta_sec) / 3600.0f;
+                m_rem_mah -= discharge_mah;
 
-            // CHỈ ĐẾM THỜI GIAN VÀ DUNG LƯỢNG TEST KHI ĐÈN THỰC SỰ BẬT SÁNG (|I| >= 20mA)
-            if (current_mag >= 20.0f) {
-                m_used_mah += discharge_mah;
-                m_discharge_sec += delta_sec;
+                // CHỈ ĐẾM THỜI GIAN VÀ DUNG LƯỢNG TEST KHI ĐÈN THỰC SỰ BẬT SÁNG (|I| >= 240mA)
+                if (current_mag >= 240.0f) {
+                    m_used_mah += discharge_mah;
+                    m_discharge_sec += delta_sec;
+                }
+
+                if (m_rem_mah < 0.0f) {
+                    m_rem_mah = 0.0f;
+                }
             }
 
-            if (m_rem_mah < 0.0f) {
-                m_rem_mah = 0.0f;
-            }
+            // Vùng đệm ổn định sau khởi động & chuyển nguồn (không neo áp đáy trong 5s đầu hoặc vùng ứng viên sạc)
+            bool in_grace = (now - m_boot_ms < BOOT_GRACE_MS) ||
+                            (now - m_source_changed_ms < SOURCE_TRANSITION_GRACE_MS);
 
-            // THUẬT TOÁN 2: NEO ĐIỆN ÁP ĐÁY CHỐNG BÁO ẢO (VOLTAGE-ANCHOR BOTTOM SYNC)
-            // Khớp điện áp thực tế khi chạy pin có tải nền (~155mA: khỏe 4.56-4.61V, yếu <=4.45V, cạn <=4.30V)
-            if (m_state.bus_voltage_v <= 4.10f) {
-                m_rem_mah = 0.0f;
-            } else if (m_state.bus_voltage_v <= 4.30f) {
-                if (m_rem_mah > 0.05f * BATTERY_NOMINAL_MAH) {
-                    m_rem_mah = 0.05f * BATTERY_NOMINAL_MAH;
+            // THUẬT TOÁN 2: NEO ĐIỆN ÁP ĐÁY CÓ DEBOUNCE (CHỐNG BÁO ẢO & TỤT 5% KHI CẮM SẠC)
+            if (!in_grace && !charge_zone && delta_sec > 0.0f) {
+                bool heavy_or_below_charge = (current_mag >= 260.0f || m_state.bus_voltage_v < 4.00f);
+
+                // Mốc 0%: sụt sâu <= 4.10V kéo dài >= 6s (12 mẫu)
+                if (m_state.bus_voltage_v <= 4.10f && heavy_or_below_charge) {
+                    if (m_anchor_0_count < ANCHOR_0_SAMPLES) m_anchor_0_count++;
+                    if (m_anchor_0_count >= ANCHOR_0_SAMPLES) {
+                        m_rem_mah = 0.0f;
+                    }
+                } else {
+                    m_anchor_0_count = 0;
                 }
-            } else if (m_state.bus_voltage_v <= 4.45f && current_mag >= 260.0f) {
-                // Pin yếu: Khi bật đèn tải nặng mà áp boost sụt <= 4.45V -> Ghì về tối đa 20%
-                if (m_rem_mah > 0.20f * BATTERY_NOMINAL_MAH) {
-                    m_rem_mah = 0.20f * BATTERY_NOMINAL_MAH;
+
+                // Mốc 5%: <= 4.30V kéo dài >= 15s (30 mẫu)
+                if (m_state.bus_voltage_v <= 4.30f && heavy_or_below_charge) {
+                    if (m_anchor_5_count < ANCHOR_5_SAMPLES) m_anchor_5_count++;
+                    if (m_anchor_5_count >= ANCHOR_5_SAMPLES && m_rem_mah > 0.05f * BATTERY_NOMINAL_MAH) {
+                        m_rem_mah = 0.05f * BATTERY_NOMINAL_MAH;
+                    }
+                } else {
+                    m_anchor_5_count = 0;
                 }
+
+                // Mốc 20%: <= 4.45V dưới tải nặng >= 260mA kéo dài >= 15s (30 mẫu)
+                if (m_state.bus_voltage_v <= 4.45f && current_mag >= 260.0f) {
+                    if (m_anchor_20_count < ANCHOR_20_SAMPLES) m_anchor_20_count++;
+                    if (m_anchor_20_count >= ANCHOR_20_SAMPLES && m_rem_mah > 0.20f * BATTERY_NOMINAL_MAH) {
+                        m_rem_mah = 0.20f * BATTERY_NOMINAL_MAH;
+                    }
+                } else {
+                    m_anchor_20_count = 0;
+                }
+            } else {
+                resetAnchorCounters();
             }
         }
 
@@ -457,9 +533,12 @@ private:
             m_state.is_low_battery = (m_state.battery_percent <= SOC_LOW_BATTERY);
             m_state.is_critical = (m_state.battery_percent <= SOC_CRITICAL_CUTOFF);
 
+            bool in_grace = (now - m_boot_ms < BOOT_GRACE_MS) ||
+                            (now - m_source_changed_ms < SOURCE_TRANSITION_GRACE_MS);
+
             // BẢO VỆ DỮ LIỆU KHẨN CẤP TRƯỚC KHI SẬP NGUỒN:
-            // Chỉ lưu đè NVS khẩn cấp khi áp sụt sâu <= 4.25V hoặc pin <= 2% (tránh ghi Flash liên tục ở mức áp bình thường!)
-            if (m_state.bus_voltage_v <= 4.25f || m_state.is_critical) {
+            // Chỉ lưu đè NVS khẩn cấp khi áp sụt sâu <= 4.25V hoặc pin <= 2% (ngoài grace period & vùng sạc)
+            if (!in_grace && !charge_zone && (m_state.bus_voltage_v <= 4.25f || m_state.is_critical)) {
                 static unsigned long s_last_crit_save_ms = 0;
                 if (now - s_last_crit_save_ms >= 5000) {
                     s_last_crit_save_ms = now;
@@ -509,6 +588,9 @@ private:
      */
     void saveStateToNVS(bool force = false) {
         unsigned long now = millis();
+        if (!force && (now - m_boot_ms < BOOT_GRACE_MS)) {
+            return;
+        }
         int delta_pct = abs(m_state.battery_percent - m_nvs_saved_percent);
 
         // Lưu khi % thay đổi >= 1%, hoặc định kỳ mỗi 30s khi xả pin nếu used_mah thay đổi >= 5mAh
@@ -560,6 +642,12 @@ private:
     unsigned long m_last_nvs_save_ms = 0;
     unsigned long m_charging_start_ms = 0;
     uint8_t m_low_v_charge_count = 0;
+
+    unsigned long m_boot_ms = 0;
+    unsigned long m_source_changed_ms = 0;
+    uint16_t m_anchor_20_count = 0;
+    uint16_t m_anchor_5_count = 0;
+    uint16_t m_anchor_0_count = 0;
 
     unsigned long m_last_sample_ms = 0;
     unsigned long m_last_reconnect_ms = 0;

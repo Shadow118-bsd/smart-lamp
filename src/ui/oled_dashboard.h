@@ -105,7 +105,7 @@ inline void enforce_hardware_shield() {
     Wire.write(SSD1306_SETMULTIPLEX);        // 0xA8: Set Multiplex Ratio
     Wire.write(0x3F);                        // 0x3F: Parameter for 0xA8 (64 MUX scanlines)
     Wire.write(SSD1306_SETDISPLAYCLOCKDIV);  // 0xD5: Display Clock Divide / Oscillator Freq
-    Wire.write(0x80);                        // 0x80: Standard oscillator freq (prevents black panel!)
+    Wire.write(0xF0);                        // 0xF0: Max oscillator freq (eliminates camera rolling-shutter banding on QR scan!)
     Wire.write(SSD1306_SETPRECHARGE);        // 0xD9: Pre-Charge Period
     Wire.write(0xF1);                        // 0xF1: Required for internal charge pump brightness!
     Wire.write(SSD1306_SETVCOMDETECT);       // 0xDB: VCOMH Deselect Level

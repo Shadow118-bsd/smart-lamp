@@ -16,12 +16,15 @@
 import asyncio
 import collections
 import io
+import ipaddress
 import json
 import math
 import os
+import queue
 import re
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -108,8 +111,12 @@ g_speaker_mute_until = 0.0
 g_wake_window_until = 0.0
 g_ptt_listen_until = 0.0         # Push-to-Talk active capture window (bypasses wake word via INMP441)
 g_latest_tts_pcm = b""           # Latest TTS PCM buffer served losslessly over TCP /api/tts_pcm
+g_tts_seq = 0                    # Monotonic TTS buffer ID (prevents race overwrites)
+g_tts_buffers = collections.OrderedDict()  # id -> pcm_bytes (keeps last 4 replies)
+g_tts_cache = collections.OrderedDict()    # normalized_text -> pcm_bytes (LRU cache, max 40)
 g_voice_seq = 0
 g_speaker_lock = threading.Lock()
+g_speaker_queue = queue.Queue(maxsize=8)  # Single sequential speaker queue (prevents concurrent TTS overwrite)
 g_prev_lamp_cmd = None           # Stores (pwr, br, cct, mode) before last change for "quay lại như cũ"
 g_last_adjust_intent = ""        # Tracks "brighter" | "dimmer" | "warmer" | "cooler" for follow-up "thêm chút nữa"
 g_dialogue_memory = collections.deque(maxlen=6)  # Recent (user_cmd, assistant_reply) turns for AI context
@@ -206,6 +213,45 @@ def get_subnet_broadcast_ip(lan_ip):
     return None
 
 
+def get_os_subnet_broadcast_ip(lan_ip: str):
+    """Compute the exact OS subnet broadcast (supports /23, /22, /24, etc.) from Windows ipconfig."""
+    if not lan_ip or lan_ip == "127.0.0.1":
+        return None
+    if sys.platform == "win32":
+        try:
+            out = subprocess.check_output(["ipconfig"], text=True, errors="ignore", timeout=3.0)
+            lines = out.splitlines()
+            for idx, line in enumerate(lines):
+                if lan_ip in line and "IPv4" in line:
+                    for nxt in lines[idx + 1 : idx + 5]:
+                        if "Subnet Mask" in nxt:
+                            m = re.search(r"(\d+\.\d+\.\d+\.\d+)", nxt)
+                            if m:
+                                net = ipaddress.IPv4Interface(f"{lan_ip}/{m.group(1)}").network
+                                return str(net.broadcast_address)
+        except Exception:
+            pass
+    return None
+
+
+def get_all_broadcast_targets(lan_ip: str):
+    """Return deduplicated broadcast + mDNS unicast targets for reliable multi-NIC & non-/24 discovery."""
+    targets = [BROADCAST_IP]
+    os_bcast = get_os_subnet_broadcast_ip(lan_ip)
+    if os_bcast and os_bcast not in targets:
+        targets.append(os_bcast)
+    slash24 = get_subnet_broadcast_ip(lan_ip)
+    if slash24 and slash24 not in targets:
+        targets.append(slash24)
+    try:
+        mdns_ip = socket.gethostbyname("smartlamp.local")
+        if mdns_ip and mdns_ip not in targets:
+            targets.append(mdns_ip)
+    except Exception:
+        pass
+    return targets
+
+
 def classify_posture(dist_cm: float) -> str:
     if dist_cm < 25.0:
         return "CÚI SÁT NGUY HIỂM (<25cm)"
@@ -257,8 +303,14 @@ def disambiguate_vietnamese_homophones(raw_text: str) -> str:
 
     # 1. Wake-word phonetic disambiguation
     text = re.sub(
-        r"\b(đè\s+nơi|đen\s+ơi|đền\s+ơi|dèn\s+ơi|đèn\s+ới|đèn\s+ời|đèn\s+ơ|để\s+gói|để\s+nói|đem\s+ơi|đêm\s+ơi|tên\s+ơi|tiền\s+ơi|đầy\s+hơi|đàn\s+ơi|đàng\s+ơi|đan\s+ơi)\b",
+        r"\b(đè\s+nơi|đen\s+ơi|đền\s+ơi|dèn\s+ơi|đèn\s+ới|đèn\s+ời|đèn\s+ơ|đèn\s+hơi|đèn\s+ngôi|đèn\s+nói|để\s+gói|để\s+nói|đẹp\s+để|đèn\s+để|đèn\s+đề|đêm\s+để|đem\s+ơi|đêm\s+ơi|tên\s+ơi|tiền\s+ơi|đầy\s+hơi|đàn\s+ơi|đàng\s+ơi|đan\s+ơi)\b",
         "đèn ơi",
+        text,
+    )
+    # Catch clipped "đèn ơi" transcribed as "để/nơi/nghỉ ngơi <lamp command>" at utterance start
+    text = re.sub(
+        r"^(?:để|nơi|nghỉ\s+ngơi)\s+(?=(?:bật|mở|tắt|tăng|giảm|chỉnh|đặt|đổi|chuyển|đọc|học)\s+(?:đèn|sáng|độ|chế\s+độ|sang|sách|bài|tập))",
+        "đèn ơi ",
         text,
     )
     # Standalone wake-word phonetic fix (e.g. user says just "Đèn ơi" and Google STT returns "nàng ơi" / "bình ơi" / "bé ơi")
@@ -286,6 +338,7 @@ def disambiguate_vietnamese_homophones(raw_text: str) -> str:
     text = re.sub(r"\bđọc\s+(sắc|xách|sát|sách)\b", "đọc sách", text)
     text = re.sub(r"\b(dàng|dàn|vằng|vàng)\s+(ấm|nắng|hơn|dịu|nhẹ)\b", r"vàng \2", text)
     text = re.sub(r"\b(trắn|trăng|trắng)\s+(lạnh|sán|xán|sáng|hơn|mát)\b", r"trắng \2", text)
+    text = re.sub(r"\b(tăng)\s+(thuế|thế|tháng)\b", "tăng sáng", text)
     text = re.sub(r"\b(sán|xán|sáng)\s+(hơn|lên|thêm|quá|nhất|rồi)\b", r"sáng \2", text)
     text = re.sub(r"\b(tôi|thối|tồi|tối)\s+(quá|om|hơn|bớt|đi)\b", r"tối \2", text)
     text = re.sub(r"\b(chối|trói|chói)\s+(mắt|quá|lắm|ghê)\b", r"chói \2", text)
@@ -400,7 +453,7 @@ def compute_pcm_metrics(pcm_bytes: bytes):
         arr = arr - float(np.mean(arr))
         peak = int(np.max(np.abs(arr)))
         rms = float(np.sqrt(np.mean(arr * arr)))
-        if peak < 180:
+        if peak < 60:
             return peak, rms, [0.0] * 64, [0.0] * 32
 
         # Downsample to 64 waveform points normalized to [-1, 1]
@@ -423,7 +476,7 @@ def compute_pcm_metrics(pcm_bytes: bytes):
     samples = struct.unpack(f"<{n_samples}h", pcm_bytes[: n_samples * 2])
     peak = max(abs(s) for s in samples)
     rms = math.sqrt(sum(s * s for s in samples) / n_samples)
-    if peak < 180:
+    if peak < 60:
         return peak, rms, [0.0] * 64, [0.0] * 32
     step = max(1, n_samples // 64)
     wave_pts = [max(-1.0, min(1.0, samples[min(n_samples - 1, i * step)] / 4000.0)) for i in range(64)]
@@ -438,7 +491,7 @@ def normalize_pcm_for_stt(pcm_bytes: bytes, target_peak: int = 22000, max_gain: 
     cleaned_bytes = highpass_filter_pcm(pcm_bytes, cutoff_hz=110.0)
     if HAS_NUMPY:
         arr = np.frombuffer(cleaned_bytes[: n_samples * 2], dtype=np.int16).astype(np.float32)
-        # Gentle consonant pre-emphasis (boosts 2-4kHz clarity of 'đ', 't', 'b', 'ch' after MCU FIR LPF)
+        # Gentle consonant pre-emphasis (0.35 matches verified 5fde7fa; 0.65 over-boosted hiss & distorted STT)
         if n_samples > 2:
             arr[1:] = arr[1:] - 0.35 * arr[:-1]
         p995 = float(np.percentile(np.abs(arr), 99.5))
@@ -458,18 +511,114 @@ def normalize_pcm_for_stt(pcm_bytes: bytes, target_peak: int = 22000, max_gain: 
     return struct.pack(f"<{n_samples}h", *scaled)
 
 
+def normalize_text_for_tts(text: str) -> str:
+    """Normalize technical units and strip markdown/emojis so Vietnamese TTS reads naturally."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"[*_`#~]+", " ", s)
+    s = re.sub(r"\b(\d{3,4})\s*[kK]\b", r"\1 kelvin", s)
+    s = re.sub(r"°\s*[cC]\b", " độ C", s)
+    s = re.sub(r"(\d+)\s*%", r"\1 phần trăm", s)
+    s = re.sub(r"\bUSB[\s\-]?C\b", "U S B C", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b(\d+(?:[.,]\d+)?)\s*cm\b", r"\1 centimet", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _split_tts_chunks(text: str, max_len: int = 180):
+    """Split long TTS text along sentence/clause/word boundaries (never mid-word)."""
+    s = re.sub(r"\s+", " ", (text or "").strip())
+    if not s:
+        return []
+    if len(s) <= max_len:
+        return [s]
+
+    chunks = []
+    sentences = [p.strip() for p in re.split(r"(?<=[\.\!\?\;\:])\s+", s) if p.strip()]
+    current = ""
+    for sent in sentences:
+        if len(sent) <= max_len:
+            if not current:
+                current = sent
+            elif len(current) + 1 + len(sent) <= max_len:
+                current = f"{current} {sent}"
+            else:
+                chunks.append(current)
+                current = sent
+        else:
+            if current:
+                chunks.append(current)
+                current = ""
+            words = sent.split(" ")
+            buf = ""
+            for w in words:
+                if len(buf) + (1 if buf else 0) + len(w) <= max_len:
+                    buf = f"{buf} {w}".strip()
+                else:
+                    if buf:
+                        chunks.append(buf)
+                    buf = w
+            if buf:
+                current = buf
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _scale_and_fade_pcm_pure_python(raw_bytes: bytes, target_ratio: float = 0.28) -> bytes:
+    """Safe pure-Python silence-trim, attenuation (0.28) & fade-in/out when numpy is absent."""
+    n = len(raw_bytes) // 2
+    if n < 4:
+        return raw_bytes
+    samples = list(struct.unpack(f"<{n}h", raw_bytes[: n * 2]))
+    first_nz = 0
+    last_nz = n - 1
+    for i, v in enumerate(samples):
+        if abs(v) > 250:
+            first_nz = max(0, i - 480)
+            break
+    for i in range(n - 1, -1, -1):
+        if abs(samples[i]) > 250:
+            last_nz = min(n - 1, i + 480)
+            break
+    if last_nz > first_nz:
+        samples = samples[first_nz : last_nz + 1]
+    peak = max((abs(v) for v in samples), default=1)
+    scale = min(1.0, (32767.0 * target_ratio) / max(float(peak), 1.0))
+    m = len(samples)
+    fade_len = min(192, m // 4)
+    out = []
+    for i, v in enumerate(samples):
+        val = v * scale
+        if fade_len > 1:
+            if i < fade_len:
+                val *= i / float(fade_len - 1)
+            elif i >= m - fade_len:
+                val *= (m - 1 - i) / float(fade_len - 1)
+        out.append(max(-32768, min(32767, int(round(val)))))
+    return struct.pack(f"<{m}h", *out)
+
+
 def synthesize_vietnamese_pcm(text: str) -> bytes:
     """
     Synthesize Vietnamese speech into 16kHz 16-bit mono PCM (attenuated 0.28 + fade-in/out).
-    Tries Microsoft Edge Neural TTS first, then automatically falls back to Google Vietnamese TTS.
+    Uses Speech Normalizer + LRU RAM Cache (<150ms for repeated phrases) + Edge Neural TTS
+    with word-safe Google Vietnamese TTS fallback.
     """
-    clean_text = re.sub(r"\s+", " ", (text or "").strip())
+    clean_text = normalize_text_for_tts(text)
     if not clean_text or not HAS_MINIAUDIO:
         return b""
 
+    with g_lock:
+        cached = g_tts_cache.get(clean_text)
+        if cached:
+            g_tts_cache.move_to_end(clean_text)
+            return cached
+
     mp3_bytes = b""
 
-    # Backend 1: Microsoft Edge Neural TTS
+    # Backend 1: Microsoft Edge Neural TTS (bounded 2.5s timeout)
     if HAS_EDGE_TTS:
         try:
             async def _fetch_edge():
@@ -480,15 +629,14 @@ def synthesize_vietnamese_pcm(text: str) -> bytes:
                         buf.extend(chunk["data"])
                 return bytes(buf)
 
-            mp3_bytes = asyncio.run(_fetch_edge())
+            mp3_bytes = asyncio.run(asyncio.wait_for(_fetch_edge(), timeout=2.5))
         except Exception:
             mp3_bytes = b""
 
-    # Backend 2: Google Translate Vietnamese TTS (no clock/token dependency)
+    # Backend 2: Google Translate Vietnamese TTS (word/punctuation-safe chunking)
     if len(mp3_bytes) < 400:
         try:
-            # Split long sentences cleanly if > 180 chars
-            chunks = [clean_text[i : i + 180] for i in range(0, len(clean_text), 180)]
+            chunks = _split_tts_chunks(clean_text, max_len=180)
             mp3_parts = bytearray()
             for part in chunks:
                 q = urllib.parse.urlencode({"ie": "UTF-8", "tl": "vi", "client": "tw-ob", "q": part})
@@ -521,8 +669,17 @@ def synthesize_vietnamese_pcm(text: str) -> bytes:
             if fade_len > 1:
                 clean[:fade_len] *= np.linspace(0.0, 1.0, fade_len)
                 clean[-fade_len:] *= np.linspace(1.0, 0.0, fade_len)
-            return np.clip(np.round(clean), -32768, 32767).astype(np.int16).tobytes()
-        return bytes(decoded.samples)
+            pcm_out = np.clip(np.round(clean), -32768, 32767).astype(np.int16).tobytes()
+        else:
+            pcm_out = _scale_and_fade_pcm_pure_python(bytes(decoded.samples), target_ratio=0.28)
+
+        if pcm_out:
+            with g_lock:
+                g_tts_cache[clean_text] = pcm_out
+                g_tts_cache.move_to_end(clean_text)
+                while len(g_tts_cache) > 40:
+                    g_tts_cache.popitem(last=False)
+        return pcm_out
     except Exception as e:
         print(f"[TTS] Audio decode error: {e}")
         return b""
@@ -1167,10 +1324,8 @@ class LanDiscoveryManager:
 
     def send_discover_broadcast(self):
         msg = b"[SHINE_DISCOVER]"
-        targets = [BROADCAST_IP]
-        subnet_bcast = get_subnet_broadcast_ip(get_local_lan_ip())
-        if subnet_bcast and subnet_bcast not in targets:
-            targets.append(subnet_bcast)
+        lan_ip = get_local_lan_ip()
+        targets = get_all_broadcast_targets(lan_ip)
         for target_ip in targets:
             try:
                 self.sock.sendto(msg, (target_ip, UDP_DISCOVERY_PORT))
@@ -1220,10 +1375,10 @@ class LanDiscoveryManager:
     def stream_pcm_to_lamp_speaker(self, pcm_bytes: bytes):
         """
         Deliver arbitrary-length 16kHz 16-bit mono PCM losslessly to ESP32 MAX98357A.
-        Signals [VOICE_PULL:16000:<bytes>] via UDP 12347 so ESP32 pulls exact PCM over TCP (/api/tts_pcm)
+        Signals [VOICE_PULL:16000:<bytes>:<id>] via UDP 12347 so ESP32 pulls exact PCM over TCP (/api/tts_pcm?id=<id>)
         with zero LwIP UDP packet drops and full TCP flow control.
         """
-        global g_speaker_mute_until, g_latest_tts_pcm
+        global g_speaker_mute_until, g_latest_tts_pcm, g_tts_seq
         if not pcm_bytes or len(pcm_bytes) < 4:
             return False
         with g_lock:
@@ -1235,12 +1390,18 @@ class LanDiscoveryManager:
         duration_sec = total_bytes / float(AUDIO_SAMPLE_RATE * 2)
 
         with g_speaker_lock:
-            g_latest_tts_pcm = pcm_bytes[:total_bytes]
-            g_speaker_mute_until = time.time() + duration_sec + 1.2
+            g_tts_seq += 1
+            tts_id = g_tts_seq
+            pcm_slice = pcm_bytes[:total_bytes]
+            g_latest_tts_pcm = pcm_slice
+            g_tts_buffers[tts_id] = pcm_slice
+            while len(g_tts_buffers) > 4:
+                g_tts_buffers.popitem(last=False)
+            g_speaker_mute_until = time.time() + duration_sec + 0.65
             try:
-                header = f"[VOICE_PULL:{AUDIO_SAMPLE_RATE}:{total_bytes}]\n".encode("utf-8")
+                header = f"[VOICE_PULL:{AUDIO_SAMPLE_RATE}:{total_bytes}:{tts_id}]\n".encode("utf-8")
                 self.sock.sendto(header, (target_ip, UDP_SPEAKER_PORT))
-                print(f"[SPEAKER TCP-PULL] Signaled {total_bytes} bytes ({duration_sec:.2f}s) to {target_ip}:{UDP_SPEAKER_PORT}")
+                print(f"[SPEAKER TCP-PULL] Signaled #{tts_id} {total_bytes} bytes ({duration_sec:.2f}s) to {target_ip}:{UDP_SPEAKER_PORT}")
                 return True
             except Exception as e:
                 print(f"[SPEAKER TCP-PULL] Signal error: {e}")
@@ -1301,14 +1462,26 @@ def record_and_broadcast_voice_event(lan_mgr, cmd: str, reply: str, action: str,
     ).start()
 
     if speak and reply:
-        def _speak_worker():
+        try:
+            g_speaker_queue.put_nowait((lan_mgr, reply))
+        except queue.Full:
+            pass
+
+
+def _speaker_worker_loop():
+    """Sequential background TTS synthesizer + speaker streamer (prevents concurrent reply race overwrites)."""
+    while True:
+        lan_mgr, reply = g_speaker_queue.get()
+        try:
             pcm = synthesize_vietnamese_pcm(reply)
             if pcm:
                 lan_mgr.stream_pcm_to_lamp_speaker(pcm)
             else:
                 lan_mgr.send_lamp_command("PLAY_CHIME")
-
-        threading.Thread(target=_speak_worker, daemon=True).start()
+        except Exception as e:
+            print(f"[SPEAKER WORKER] Error: {e}")
+        finally:
+            g_speaker_queue.task_done()
 
 
 def handle_recognized_speech_text(lan_mgr, raw_text: str, force_command: bool = False):
@@ -1478,7 +1651,7 @@ def udp_audio_receiver(lan_mgr):
     noise_floor_rms = 85.0
 
     def _dispatch_utterance(buf_bytes: bytes, force_cmd: bool):
-        if len(buf_bytes) >= int(AUDIO_SAMPLE_RATE * 2 * 0.35):
+        if len(buf_bytes) >= int(AUDIO_SAMPLE_RATE * 2 * 0.25):
             threading.Thread(
                 target=process_inmp441_utterance,
                 args=(lan_mgr, buf_bytes, force_cmd),
@@ -1492,7 +1665,7 @@ def udp_audio_receiver(lan_mgr):
             now = time.time()
             # Reset visualizer to flat silence if no audio packet arrived recently
             with g_lock:
-                if now - g_lamp_state["mic"]["last_audio_ts"] > 0.8:
+                if now - g_lamp_state["mic"]["last_audio_ts"] > 1.8:
                     g_lamp_state["mic"]["peak"] = 0
                     g_lamp_state["mic"]["rms"] = 0.0
                     g_lamp_state["mic"]["voice_detected"] = False
@@ -1852,13 +2025,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <ul class="hist-list" id="voiceHistList"></ul>
         </div>
 
-        <!-- Oscilloscope Mic INMP441 (Phẳng yên tĩnh khi không có âm thanh) -->
+        <!-- Oscilloscope & Phổ Quang Mic INMP441 (Thời gian thực) -->
         <div class="card">
             <div class="card-header">
-                <span>Tín Hiệu Micro INMP441 (UDP 12345 • Không dùng mic laptop)</span>
+                <span>Tín Hiệu Micro INMP441 &amp; Sơ Đồ Phổ Quang (UDP 12345 • 0–8 kHz)</span>
                 <span id="micPeakText" style="font-family: Consolas, monospace;">Peak: 0 | RMS: 0.0</span>
             </div>
             <canvas id="waveCanvas" width="880" height="72"></canvas>
+            <canvas id="specCanvas" width="880" height="84" style="margin-top: 8px; width: 100%; border-radius: 6px;"></canvas>
+            <div style="display:flex; justify-content:space-between; font-size:0.72rem; color:#64748b; margin-top:4px;">
+                <span>Phổ quang (Spectrogram 0–8 kHz)</span>
+                <span>Thấp (0 Hz) → Trung (4 kHz) → Cao (8 kHz)</span>
+            </div>
         </div>
 
         <div class="card">
@@ -1881,6 +2059,34 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         let isSliding = false;
         const wCanvas = document.getElementById('waveCanvas');
         const wCtx = wCanvas.getContext('2d');
+        const sCanvas = document.getElementById('specCanvas');
+        const sCtx = sCanvas.getContext('2d');
+        sCtx.fillStyle = '#020617';
+        sCtx.fillRect(0, 0, sCanvas.width, sCanvas.height);
+
+        function specColor(val) {
+            const v = Math.max(0, Math.min(1, val));
+            if (v < 0.03) return '#020617';
+            if (v < 0.25) return `rgb(14, ${Math.round(70 + v * 360)}, ${Math.round(130 + v * 400)})`;
+            if (v < 0.55) return `rgb(${Math.round((v - 0.25) * 420)}, ${Math.round(180 + (v - 0.25) * 180)}, ${Math.round(230 - (v - 0.25) * 420)})`;
+            if (v < 0.80) return `rgb(${Math.round(180 + (v - 0.55) * 300)}, ${Math.round(215 - (v - 0.55) * 340)}, 35)`;
+            return `rgb(248, ${Math.round(120 - (v - 0.8) * 360)}, ${Math.round(80 + (v - 0.8) * 200)})`;
+        }
+
+        function drawSpectrogram(bins, peak) {
+            const w = sCanvas.width, h = sCanvas.height;
+            const colW = 4;
+            sCtx.drawImage(sCanvas, colW, 0, w - colW, h, 0, 0, w - colW, h);
+            sCtx.fillStyle = '#020617';
+            sCtx.fillRect(w - colW, 0, colW, h);
+            if (!bins || !bins.length || peak < 60) return;
+            const binH = h / bins.length;
+            for (let i = 0; i < bins.length; i++) {
+                const y = h - (i + 1) * binH;
+                sCtx.fillStyle = specColor(bins[i]);
+                sCtx.fillRect(w - colW, y, colW, Math.ceil(binH));
+            }
+        }
 
         function drawWaveform(samples, peak) {
             const w = wCanvas.width, h = wCanvas.height;
@@ -1890,7 +2096,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             wCtx.lineWidth = 1;
             wCtx.beginPath(); wCtx.moveTo(0, h / 2); wCtx.lineTo(w, h / 2); wCtx.stroke();
 
-            if (!samples || peak < 180) {
+            if (!samples || peak < 60) {
                 wCtx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
                 wCtx.lineWidth = 1.6;
                 wCtx.beginPath(); wCtx.moveTo(0, h / 2); wCtx.lineTo(w, h / 2); wCtx.stroke();
@@ -1957,6 +2163,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 const m = data.mic;
                 document.getElementById('micPeakText').innerText = `Peak: ${m.peak} | RMS: ${m.rms.toFixed(1)}`;
                 drawWaveform(m.waveform, m.peak);
+                drawSpectrogram(m.spectrogram, m.peak);
 
                 // Assistant reply card
                 const v = data.voice;
@@ -2042,9 +2249,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             } catch (e) {}
         }
 
+        let isFetchingStatus = false;
+        async function pollStatusLoop() {
+            if (isFetchingStatus) return;
+            isFetchingStatus = true;
+            try { await fetchStatus(); } finally { isFetchingStatus = false; }
+        }
+
         drawWaveform([], 0);
-        setInterval(fetchStatus, 250);
-        fetchStatus();
+        setInterval(pollStatusLoop, 80);
+        pollStatusLoop();
     </script>
 </body>
 </html>
@@ -2068,7 +2282,13 @@ class LocalHubRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(DASHBOARD_HTML.encode("utf-8"))
 
         elif url.path == "/api/tts_pcm":
-            pcm_data = g_latest_tts_pcm
+            qs = urllib.parse.parse_qs(url.query)
+            req_id = qs.get("id", [None])[0]
+            with g_speaker_lock:
+                if req_id and req_id.isdigit() and int(req_id) in g_tts_buffers:
+                    pcm_data = g_tts_buffers[int(req_id)]
+                else:
+                    pcm_data = g_latest_tts_pcm
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(len(pcm_data)))
@@ -2176,6 +2396,7 @@ def main():
     lan_mgr = LanDiscoveryManager()
     LocalHubRequestHandler.lan_mgr = lan_mgr
 
+    threading.Thread(target=_speaker_worker_loop, daemon=True).start()
     threading.Thread(target=udp_telemetry_listener, args=(lan_mgr,), daemon=True).start()
     threading.Thread(target=udp_audio_receiver, args=(lan_mgr,), daemon=True).start()
     threading.Thread(target=lan_mgr.discovery_worker, daemon=True).start()

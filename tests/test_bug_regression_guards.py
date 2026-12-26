@@ -352,7 +352,7 @@ class TestBug04_OledBlackoutSelfHealAndWelcomeBoot(unittest.TestCase):
         for token in (
             "0x23",                     # Kill Fade-Out / Blinking
             "SSD1306_SETDISPLAYCLOCKDIV",
-            "0x80",
+            "0xF0",
             "SSD1306_SETPRECHARGE",
             "0xF1",
             "SSD1306_SETVCOMDETECT",

@@ -28,6 +28,8 @@ extern IPAddress g_server_ip;
 extern WiFiUDP udp_audio;
 extern WiFiUDP udp_speaker;
 extern volatile bool g_udp_ready;
+extern volatile unsigned long g_udp_backoff_until_ms;
+extern LightingManager lighting;
 
 extern bool g_speaker_online;
 extern bool g_mic_online;
@@ -331,12 +333,21 @@ inline void mic_stream_task(void* pvParameters) {
 
             g_mic_last_peak = max_peak;
 
-            // Multi-sample Acoustic VAD
+            // Adaptive Multi-sample Acoustic VAD (tracks ambient room noise < 380 so evening noise ~330 never floods ENOMEM,
+            // while clamping max threshold at 520 / 85 so human speech at 50-80cm NEVER gets locked out!)
+            static float s_noise_mae = 42.0f;
+            static float s_noise_peak = 200.0f;
             uint32_t mae = (frames > 0) ? (sum_abs / frames) : 0;
             g_mic_last_mae = (uint16_t)min((uint32_t)65535, mae);
-            bool is_voice_frame = (max_peak >= 320 && mae >= 45 && count_above_thresh >= 8);
+            uint16_t dyn_peak_thresh = (uint16_t)constrain((int)(s_noise_peak * 1.55f), 380, 520);
+            uint16_t dyn_mae_thresh  = (uint16_t)constrain((int)(s_noise_mae  * 1.55f),  52,  85);
+            bool is_voice_frame = (max_peak >= dyn_peak_thresh && mae >= dyn_mae_thresh && count_above_thresh >= 6);
             if (is_voice_frame) {
                 voice_hangover_until_ms = now + 1800; // Hold open for 1.8s
+            } else if (max_peak < 380) {
+                // Only learn from true low-level ambient noise (never let soft human speech inflate the noise floor!)
+                s_noise_mae  = s_noise_mae  * 0.96f + (float)mae      * 0.04f;
+                s_noise_peak = s_noise_peak * 0.96f + (float)max_peak * 0.04f;
             }
             g_mic_voice_active = (now < voice_hangover_until_ms);
 
@@ -350,20 +361,39 @@ inline void mic_stream_task(void* pvParameters) {
 
             if (tx_count >= 512) {
                 static unsigned long last_idle_audio_ms = 0;
+                static uint8_t s_enomem_streak = 0;
                 bool should_send_audio = false;
-                if (now < voice_hangover_until_ms) {
+                if ((long)(now - voice_hangover_until_ms) < 0) {
                     should_send_audio = true;
                 } else if (now - last_idle_audio_ms >= 500) {
                     last_idle_audio_ms = now;
                     should_send_audio = true;
                 }
 
-                if (should_send_audio && WiFi.status() == WL_CONNECTED && g_udp_ready && g_server_ip != IPAddress(0, 0, 0, 0)) {
+                // Pause UDP mic only while actively showing the QR setup screen
+                bool qr_setup_busy = lighting.isQrScreenActive();
+                if (should_send_audio && !qr_setup_busy && WiFi.status() == WL_CONNECTED && g_udp_ready &&
+                    g_server_ip != IPAddress(0, 0, 0, 0) && (long)(now - g_udp_backoff_until_ms) >= 0) {
                     IPAddress target = g_server_ip;
                     udp_audio.beginPacket(target, UDP_AUDIO_PORT);
                     udp_audio.write((const uint8_t*)tx_buffer, tx_count * 2);
                     if (!udp_audio.endPacket()) {
+                        if (s_enomem_streak < 20) s_enomem_streak++;
+                        if (s_enomem_streak >= 8) {
+                            // Sustained Wi-Fi TX queue stall: pause ALL UDP for 1.5s & rebind udp_audio cleanly to drain buffers
+                            Serial.printf("[NET_HEAL] ENOMEM streak=%u, heap=%u, max=%u, rssi=%d -> draining 1.5s\n",
+                                          s_enomem_streak, ESP.getFreeHeap(), ESP.getMaxAllocHeap(), WiFi.RSSI());
+                            udp_audio.stop();
+                            udp_audio.begin(UDP_AUDIO_PORT);
+                            g_udp_backoff_until_ms = now + 1500UL;
+                            s_enomem_streak = 0;
+                        } else {
+                            unsigned long backoff_ms = (s_enomem_streak <= 2) ? 50UL : 250UL;
+                            g_udp_backoff_until_ms = now + backoff_ms;
+                        }
                         vTaskDelay(pdMS_TO_TICKS(15));
+                    } else {
+                        s_enomem_streak = 0;
                     }
                 }
                 tx_count = 0;
@@ -511,6 +541,7 @@ inline void stream_audio_from_serial(uint32_t total_bytes) {
                 write_mono_pcm_chunk_to_i2s(rx_chunk, n, has_carry, carry_byte, dsp, 11, 10);
             }
         } else {
+            lighting.update();
             vTaskDelay(1);
         }
     }
@@ -606,23 +637,32 @@ inline void stream_audio_from_udp(uint32_t total_bytes) {
 }
 
 // Lossless TCP HTTP pull for PC-synthesized Vietnamese replies (100% immune to LwIP 6-packet UDP drops)
-inline void stream_audio_from_http_tcp(uint32_t total_bytes) {
+inline void stream_audio_from_http_tcp(uint32_t total_bytes, uint32_t tts_id = 0) {
     if (!g_speaker_online || total_bytes < 4 || g_server_ip == IPAddress(0, 0, 0, 0)) return;
 
+    // Pause UDP mic & telemetry bursts BEFORE opening TCP so LwIP never hits ENOMEM (12) during HTTP header RX
+    g_speaker_playing = true;
+    g_udp_backoff_until_ms = millis() + 2500;
+
     WiFiClient client;
-    client.setTimeout(1500);
+    client.setTimeout(2500);
     if (!client.connect(g_server_ip, 8080)) {
+        g_speaker_playing = false;
         Serial.println("[TCP AUDIO] Connect to PC server :8080 failed!");
         return;
     }
 
-    client.printf("GET /api/tts_pcm HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", g_server_ip.toString().c_str());
+    if (tts_id > 0) {
+        client.printf("GET /api/tts_pcm?id=%u HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", tts_id, g_server_ip.toString().c_str());
+    } else {
+        client.printf("GET /api/tts_pcm HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", g_server_ip.toString().c_str());
+    }
 
     // Wait for end of HTTP headers (\r\n\r\n)
     unsigned long hdr_start = millis();
     int match = 0;
     const char* target_seq = "\r\n\r\n";
-    while (millis() - hdr_start < 2000 && (client.connected() || client.available())) {
+    while (millis() - hdr_start < 3500 && (client.connected() || client.available())) {
         if (client.available()) {
             char c = (char)client.read();
             if (c == target_seq[match]) {
@@ -632,11 +672,13 @@ inline void stream_audio_from_http_tcp(uint32_t total_bytes) {
                 match = (c == '\r') ? 1 : 0;
             }
         } else {
+            lighting.update();
             vTaskDelay(1);
         }
     }
     if (match < 4) {
         client.stop();
+        g_speaker_playing = false;
         Serial.println("[TCP AUDIO] HTTP header timeout!");
         return;
     }
@@ -651,12 +693,15 @@ inline void stream_audio_from_http_tcp(uint32_t total_bytes) {
     SpeakerVoiceDsp dsp;
     uint8_t rx_buf[512];
     unsigned long last_rx_ms = millis();
+    unsigned long disc_ms = 0;
 
     g_speaker_playing = true;
 
-    while (received < target_bytes && (millis() - last_rx_ms < 2500)) {
+    while (received < target_bytes && (millis() - last_rx_ms < 3000)) {
+        g_udp_backoff_until_ms = millis() + 1000;
         int avail = client.available();
         if (avail > 0) {
+            disc_ms = 0;
             int want = min((int)sizeof(rx_buf), min(avail, (int)(target_bytes - received)));
             int n = client.read(rx_buf, want);
             if (n > 0) {
@@ -683,12 +728,19 @@ inline void stream_audio_from_http_tcp(uint32_t total_bytes) {
                 }
             }
         } else {
-            if (!client.connected()) break;
+            if (!client.connected()) {
+                if (disc_ms == 0) disc_ms = millis();
+                else if (millis() - disc_ms >= 500) break;
+            } else {
+                disc_ms = 0;
+            }
+            lighting.update();
             vTaskDelay(1);
         }
     }
 
     client.stop();
+    Serial.printf("[TCP AUDIO RX DONE] Target: %u, Streamed: %u bytes\n", target_bytes, received);
 
     if (!i2s_started && prebuf_len >= 4) {
         i2s_started = speaker_acquire();

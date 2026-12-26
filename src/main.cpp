@@ -72,6 +72,7 @@ WiFiUDP udp;
 WiFiUDP udp_audio;
 WiFiUDP udp_speaker;
 volatile bool g_udp_ready = false;
+volatile unsigned long g_udp_backoff_until_ms = 0;
 IPAddress g_server_ip(0, 0, 0, 0); // Dynamically bound only when a real PC Server handshakes via LAN Discovery (prevents 1.3s ARP stall!)
 
 // 🔒 LOCKED SENSORS SUBSYSTEM INSTANCE (BME280 + VL53L0X + PIR)
@@ -157,11 +158,11 @@ void handle_serial_char(char c) {
                 lighting.setQrScreenActive(false);
                 Serial.println(F("[OLED] Wi-Fi QR Screen CLOSED via Serial."));
             } else if (cmd == "WIFI_INFO") {
-                Serial.printf("[WIFI_INFO] mode=%d, ap_ssid='%s', ap_ip=%s, ap_sta=%u, ch=%d, txpwr=%d, sta_stat=%d, sta_ip=%s, rssi=%d, rst=%d\n",
+                Serial.printf("[WIFI_INFO] mode=%d, ap_ssid='%s', ap_ip=%s, ap_sta=%u, ch=%d, txpwr=%d, sta_stat=%d, sta_ip=%s, rssi=%d, rst=%d, heap=%u, max=%u, chipT=%.1fC\n",
                               (int)WiFi.getMode(), WiFi.softAPSSID().c_str(), WiFi.softAPIP().toString().c_str(),
                               WiFi.softAPgetStationNum(), WiFi.channel(), (int)WiFi.getTxPower(),
                               (int)WiFi.status(), WiFi.localIP().toString().c_str(), WiFi.RSSI(),
-                              (int)esp_reset_reason());
+                              (int)esp_reset_reason(), ESP.getFreeHeap(), ESP.getMaxAllocHeap(), temperatureRead());
             } else if (cmd == "[CAPTURE_OLED]" || cmd == "DUMP_OLED" || cmd == "CAPTURE_OLED") {
                 uint8_t* buf = display.getBuffer();
                 if (buf) {
@@ -186,7 +187,7 @@ void handle_serial_char(char c) {
 }
 
 void setup() {
-    setCpuFrequencyMhz(160); // 160MHz eliminates overheating, cuts power ~40% while preserving full APB/I2S/PWM clock accuracy
+    setCpuFrequencyMhz(80); // 80MHz keeps full 80MHz APB/Wi-Fi/I2S/PWM clocks while cutting ESP32-S3 SuperMini heat & power!
     Serial.setRxBufferSize(16384); // Expand USB-CDC RX buffer to 16KB to prevent ANY byte loss
     Serial.begin(115200);
     // Power-On Rail Stabilization (750ms lets USB/5V capacitors & MAX98357A settle cleanly on cold plug-in)
@@ -257,6 +258,11 @@ void setup() {
             Serial.printf("[SOFTAP] DHCP IP ASSIGNED -> %s\n", IPAddress(info.wifi_ap_staipassigned.ip.addr).toString().c_str());
         } else if (event == ARDUINO_EVENT_WIFI_AP_STADISCONNECTED) {
             Serial.printf("[SOFTAP] Client DISCONNECTED (stations=%u)\n", WiFi.softAPgetStationNum());
+        } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+            WiFi.setSleep(false);
+            esp_wifi_set_ps(WIFI_PS_NONE);
+            esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
+            WiFi.setTxPower(WIFI_POWER_8_5dBm);
         }
     });
     WiFi.mode(WIFI_AP_STA);
@@ -265,6 +271,7 @@ void setup() {
     WiFi.softAP("SmartLamp-AI", "12345678", 1, 0, 4);
     delay(150); // Let SoftAP RF settle cleanly before capping TX power
     WiFi.setTxPower(WIFI_POWER_8_5dBm); // Cap RF TX power on ESP32-S3 SuperMini to prevent 3.3V rail droop & I2C/OLED EMI glitches
+    esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G); // Robust 11b/g modulation prevents 11n MCS7 stalls on tiny ceramic antenna
     esp_wifi_set_ps(WIFI_PS_NONE);
     WiFi.setSleep(false); // Disable modem sleep to prevent DHCP timeouts & latency
 
@@ -378,11 +385,12 @@ void loop() {
     static unsigned long s_last_net_diag_ms = 0;
     if (now - s_last_net_diag_ms >= 2000) {
         s_last_net_diag_ms = now;
-        Serial.printf("[LAMP_NET] Ready=%d, WF_Stat=%d, IP=%s, Subnet=%s, Server=%s\n",
+        Serial.printf("[LAMP_NET] Ready=%d, WF_Stat=%d, IP=%s, Subnet=%s, Server=%s, Heap=%u, MaxBlk=%u, ChipT=%.1fC\n",
                       g_udp_ready ? 1 : 0, (int)WiFi.status(),
                       WiFi.localIP().toString().c_str(),
                       WiFi.broadcastIP().toString().c_str(),
-                      g_server_ip.toString().c_str());
+                      g_server_ip.toString().c_str(),
+                      ESP.getFreeHeap(), ESP.getMaxAllocHeap(), temperatureRead());
     }
 
     // Check UDP Telemetry & Discovery Port (12346) for incoming PC Server Discovery or commands
@@ -426,11 +434,19 @@ void loop() {
                 if (pkt.startsWith("[VOICE_PULL:")) {
                     int idx1 = pkt.indexOf(':');
                     int idx2 = pkt.indexOf(':', idx1 + 1);
-                    int idx3 = pkt.indexOf(']', idx2 + 1);
-                    if (idx2 > 0 && idx3 > 0) {
-                        uint32_t total_bytes = pkt.substring(idx2 + 1, idx3).toInt();
+                    int idx3 = pkt.indexOf(':', idx2 + 1);
+                    int idx_end = pkt.indexOf(']', idx2 + 1);
+                    if (idx2 > 0 && idx_end > 0) {
+                        uint32_t total_bytes = 0;
+                        uint32_t tts_id = 0;
+                        if (idx3 > 0 && idx3 < idx_end) {
+                            total_bytes = pkt.substring(idx2 + 1, idx3).toInt();
+                            tts_id = pkt.substring(idx3 + 1, idx_end).toInt();
+                        } else {
+                            total_bytes = pkt.substring(idx2 + 1, idx_end).toInt();
+                        }
                         if (total_bytes > 0 && total_bytes < 2000000) {
-                            stream_audio_from_http_tcp(total_bytes);
+                            stream_audio_from_http_tcp(total_bytes, tts_id);
                         }
                     }
                 } else if (pkt.startsWith("[VOICE_START:")) {
@@ -473,6 +489,7 @@ void loop() {
     // Only transmit UDP telemetry when an active PC Server has paired & sent heartbeat (eliminates 1.3s ARP stall!)
     bool pc_server_active = (g_udp_ready && WiFi.status() == WL_CONNECTED &&
                              g_server_ip != IPAddress(0, 0, 0, 0) && !offline_reflex.isOffline());
+    bool udp_tx_allowed = pc_server_active && !g_speaker_playing && ((long)(now - g_udp_backoff_until_ms) >= 0);
 
     // 🧠 Offline On-Device TinyML Voice Recognition:
     //    Active when Wi-Fi is offline OR when on USB Direct DC without PC Server (never stacks Wi-Fi + TinyML on battery!)
@@ -480,20 +497,58 @@ void loop() {
                         ((WiFi.status() != WL_CONNECTED) || (!pc_server_active && power.isDirectDc()));
     tinyml_try_recognize(allow_tinyml);
 
-    // 🔒 Broadcast Telemetry (every 100ms on Serial, plus UDP only when PC Server is online)
+    // 🔒 Broadcast Telemetry (every 100ms on Serial, plus UDP every 500ms when PC Server is online & not in ENOMEM backoff)
     static unsigned long s_last_telemetry_call_ms = 0;
+    static unsigned long s_last_udp_sensor_ms = 0;
     if (now - s_last_telemetry_call_ms >= 100) {
         s_last_telemetry_call_ms = now;
-        WiFiUDP* udp_target = pc_server_active ? &udp : nullptr;
+        bool send_udp_now = udp_tx_allowed && (now - s_last_udp_sensor_ms >= 800);
+        if (send_udp_now) s_last_udp_sensor_ms = now;
+        WiFiUDP* udp_target = send_udp_now ? &udp : nullptr;
         sensors.broadcastTelemetry(udp_target, g_server_ip, UDP_TELEMETRY_PORT, g_speaker_online, g_oled_online, g_mic_online, g_mic_active_listening, g_mic_last_peak);
     }
 
-    // ⚡ Broadcast Battery Telemetry (Every 500ms on Serial, plus UDP only when PC Server is online)
+    // ⚡ Broadcast Battery Telemetry (Every 500ms on Serial, plus UDP every 1000ms when PC Server is online & not in ENOMEM backoff)
     static unsigned long s_last_bat_telemetry_ms = 0;
+    static unsigned long s_last_udp_bat_ms = 0;
     if (now - s_last_bat_telemetry_ms >= 500) {
         s_last_bat_telemetry_ms = now;
-        WiFiUDP* udp_target = pc_server_active ? &udp : nullptr;
+        bool send_bat_udp = udp_tx_allowed && (now - s_last_udp_bat_ms >= 1000);
+        if (send_bat_udp) s_last_udp_bat_ms = now;
+        WiFiUDP* udp_target = send_bat_udp ? &udp : nullptr;
         power.broadcastTelemetry(udp_target, g_server_ip, UDP_TELEMETRY_PORT);
+    }
+
+    // 💡 Sync live Lighting State (pwr/br/cct/mode) back to PC Server on change or every 1000ms (fixes State Desync!)
+    if (udp_tx_allowed) {
+        static int s_last_sent_pwr = -1;
+        static int s_last_sent_br = -1;
+        static int s_last_sent_cct = -1;
+        static int s_last_sent_mode = -1;
+        static unsigned long s_last_lamp_sync_ms = 0;
+        int cur_br = lighting.getBrightness();
+        int cur_pwr = (cur_br > 0) ? 1 : 0;
+        int cur_cct = lighting.getCct();
+        int cur_mode = lighting.getMode();
+        bool changed = (cur_pwr != s_last_sent_pwr || cur_br != s_last_sent_br ||
+                        cur_cct != s_last_sent_cct || cur_mode != s_last_sent_mode);
+        if (changed || (now - s_last_lamp_sync_ms >= 1000)) {
+            s_last_lamp_sync_ms = now;
+            char lamp_buf[96];
+            snprintf(lamp_buf, sizeof(lamp_buf),
+                     "{\"type\":\"LAMP_STATE\",\"pwr\":%d,\"br\":%d,\"cct\":%d,\"mode\":%d}",
+                     cur_pwr, cur_br, cur_cct, cur_mode);
+            udp.beginPacket(g_server_ip, UDP_TELEMETRY_PORT);
+            udp.write((const uint8_t*)lamp_buf, strlen(lamp_buf));
+            if (udp.endPacket()) {
+                s_last_sent_pwr = cur_pwr;
+                s_last_sent_br = cur_br;
+                s_last_sent_cct = cur_cct;
+                s_last_sent_mode = cur_mode;
+            } else {
+                g_udp_backoff_until_ms = now + 400;
+            }
+        }
     }
 
     // Cooperative 2ms yield on Core 1: feeds IDLE1 Watchdog (eliminates TG0WDT_SYS_RST!),
